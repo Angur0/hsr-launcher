@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+settings.ini
+assets/avatar.png
+.DS_Store

@@ -1,0 +1,807 @@
+/* ─── HSR Phone Launcher — style.css ─────────────────────────────────────── */
+/* Runtime variables (@accent, @scrim_bg) injected by hsr_launcher.py          */
+
+window,
+window * {
+    font-family: "D-DIN", sans-serif;
+}
+
+window {
+    background: transparent;
+}
+
+button,
+flowboxchild {
+    outline: none;
+    outline-style: none;
+}
+
+/* ── Full-window overlay & backdrop ─────────────────────────────────── */
+.hsr-overlay {
+    background-color: #111111;
+    border: none;
+    border-radius: 0;
+}
+
+.hsr-overlay.anim-hidden-right {
+    opacity: 0.0;
+    transform: translateX(56px);
+}
+
+.hsr-overlay.anim-hidden-left {
+    opacity: 0.0;
+    transform: translateX(-56px);
+}
+
+.hsr-overlay.anim-open {
+    opacity: 1.0;
+    transform: translateX(0px);
+    transition: opacity 230ms cubic-bezier(0.22, 1, 0.36, 1),
+                transform 230ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hsr-overlay.anim-closing-right {
+    opacity: 0.0;
+    transform: translateX(56px);
+    transition: opacity 180ms cubic-bezier(0.4, 0, 1, 1),
+                transform 180ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.hsr-overlay.anim-closing-left {
+    opacity: 0.0;
+    transform: translateX(-56px);
+    transition: opacity 180ms cubic-bezier(0.4, 0, 1, 1),
+                transform 180ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.hsr-root {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+}
+
+.hsr-scrim {
+    background-color: @scrim_bg;
+}
+
+/* ── Header (transparent so zero color seam with rest of launcher) ───── */
+.hsr-header {
+    background: transparent;
+    padding: 12px 14px 8px 14px;
+    border: none;
+}
+
+.hsr-status-row {
+    margin-bottom: 10px;
+}
+
+.hsr-os-label {
+    color: rgba(240, 230, 204, 0.85);
+    font-size: 11px;
+    letter-spacing: 0.4px;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.hsr-username {
+    color: #f0e6cc;
+    font-size: 18px;
+    font-weight: bold;
+    letter-spacing: 0.6px;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.hsr-sublabel {
+    color: @accent;
+    font-size: 11px;
+    opacity: 0.92;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.hsr-info-badge {
+    color: #f0e6cc;
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: bold;
+    min-width: 15px;
+    min-height: 15px;
+    padding: 0;
+}
+
+/* Translucent dark box below profile row (matches HSR bio box) */
+.hsr-uptime-box {
+    background-color: rgba(0, 0, 0, 0.44);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 4px;
+    padding: 7px 12px;
+    margin-top: 10px;
+}
+
+.hsr-uptime-title {
+    color: rgba(212, 197, 160, 0.72);
+    font-size: 11px;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+}
+
+.hsr-uptime-value {
+    color: #f0e6cc;
+    font-size: 12px;
+    font-weight: bold;
+    letter-spacing: 0.4px;
+}
+
+/* White rounded-pill meatball button (HSR header style) */
+.hsr-meatball-btn {
+    background-color: #f2f0ec;
+    color: #181612;
+    border: none;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: bold;
+    letter-spacing: 1px;
+    padding: 2px 10px;
+    min-height: 22px;
+    min-width: 38px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+.hsr-meatball-btn:hover {
+    background-color: #ffffff;
+}
+
+/* ── Storage bar ─────────────────────────────────────────────────────── */
+.hsr-storage-row {
+    padding: 6px 14px 8px 14px;
+    border: none;
+    background: transparent;
+}
+
+.hsr-storage-label {
+    color: #b09a64;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.hsr-storage-value {
+    color: #cbb680;
+    font-size: 11px;
+    font-family: "D-DIN", sans-serif;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.hsr-storage-bar trough {
+    background-color: rgba(26, 23, 16, 0.78);
+    border: 1px solid rgba(58, 48, 32, 0.8);
+    border-radius: 3px;
+    min-height: 5px;
+}
+
+.hsr-storage-bar progress {
+    background: linear-gradient(90deg, @accent 0%, #e8c87a 100%);
+    border-radius: 3px;
+}
+
+/* ── Search ──────────────────────────────────────────────────────────── */
+.hsr-search-box {
+    background-color: rgba(12, 12, 16, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 2px;
+    margin: 8px 14px 4px 14px;
+    padding: 0;
+}
+
+.hsr-search-box entry {
+    background: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    color: #d4c5a0;
+    font-size: 12px;
+    padding: 6px 10px;
+    min-height: 0;
+}
+
+.hsr-search-box entry:focus,
+.hsr-search-box entry:focus-within {
+    outline: none;
+    box-shadow: none;
+    border: none;
+}
+
+.hsr-search-box entry placeholder {
+    color: #6a5b3c;
+}
+
+/* ── Pinned top rectangles & App grid ─────────────────────────────────── */
+.hsr-grid-scroll {
+    background: transparent;
+}
+
+.hsr-pinned-grid {
+    background: transparent;
+    padding: 6px 10px 0px 10px;
+}
+
+.hsr-pinned-grid flowboxchild {
+    background: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    padding: 4px;
+    margin: 0;
+}
+
+.hsr-pinned-tile {
+    background-color: rgba(12, 12, 16, 0.46);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 0px;
+    padding: 8px 12px 8px 12px;
+    margin: 0;
+    outline: none;
+    box-shadow: none;
+    min-height: 83px;
+    transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.hsr-pinned-tile image {
+    opacity: 0.92;
+    transition: opacity 120ms ease;
+}
+
+.hsr-pinned-tile:hover,
+.hsr-pinned-tile:focus,
+.hsr-pinned-tile:focus-visible {
+    background-color: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.38);
+    box-shadow: inset 0 0 16px rgba(255, 255, 255, 0.08);
+    outline: none;
+}
+
+.hsr-pinned-tile:active {
+    background-color: rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 0 18px rgba(255, 255, 255, 0.14);
+    outline: none;
+}
+
+.hsr-pinned-tile:hover image,
+.hsr-pinned-tile:focus image,
+.hsr-pinned-tile:focus-visible image {
+    opacity: 1.0;
+}
+
+.hsr-pinned-kicker {
+    color: rgba(212, 197, 160, 0.56);
+    font-size: 9px;
+    font-weight: bold;
+    letter-spacing: 0.9px;
+    text-transform: uppercase;
+}
+
+.hsr-pinned-label {
+    color: #f4f4f4;
+    font-size: 13px;
+    font-weight: bold;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.hsr-tile.pinned {
+    border-color: rgba(200, 169, 110, 0.44);
+}
+
+.hsr-context-popover contents {
+    background-color: rgba(15, 14, 12, 0.96);
+    border: 1px solid rgba(200, 169, 110, 0.44);
+    border-radius: 4px;
+    padding: 4px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.78);
+}
+
+.hsr-context-item {
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    color: #f0e6cc;
+    font-size: 12px;
+    padding: 6px 10px;
+}
+
+.hsr-context-item:hover,
+.hsr-context-item:focus,
+.hsr-context-item:focus-visible {
+    background-color: rgba(200, 169, 110, 0.20);
+    color: #ffffff;
+}
+
+.hsr-context-item:disabled {
+    color: rgba(212, 197, 160, 0.40);
+}
+
+.hsr-unified-grid {
+    background: transparent;
+    padding: 6px 14px 12px 14px;
+}
+
+.hsr-grid {
+    background: transparent;
+    padding: 2px 10px 12px 10px;
+}
+
+.hsr-grid flowboxchild {
+    background: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    padding: 4px;
+    margin: 0;
+}
+
+.hsr-tile {
+    background-color: rgba(12, 12, 16, 0.42);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 0px;
+    padding: 6px 4px 4px 4px;
+    margin: 0;
+    outline: none;
+    box-shadow: none;
+    min-width: 68px;
+    min-height: 83px;
+    transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.hsr-tile image {
+    opacity: 0.90;
+    transition: opacity 120ms ease;
+}
+
+.hsr-tile:hover,
+.hsr-tile:focus,
+.hsr-tile:focus-visible {
+    background-color: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.34);
+    box-shadow: inset 0 0 14px rgba(255, 255, 255, 0.08);
+    outline: none;
+}
+
+.hsr-tile:active {
+    background-color: rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 0 18px rgba(255, 255, 255, 0.14);
+    outline: none;
+}
+
+.hsr-tile:hover image,
+.hsr-tile:focus image,
+.hsr-tile:focus-visible image {
+    opacity: 1.0;
+}
+
+.hsr-tile-label {
+    color: #f0f0f0;
+    font-size: 11px;
+    margin-top: 4px;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+    transition: color 120ms ease;
+}
+
+.hsr-tile:hover .hsr-tile-label,
+.hsr-tile:focus .hsr-tile-label,
+.hsr-tile:focus-visible .hsr-tile-label {
+    color: #ffffff;
+}
+
+/* ── Settings panel ──────────────────────────────────────────────────── */
+.hsr-settings {
+    padding: 14px 16px 20px 16px;
+    background: transparent;
+}
+
+.hsr-settings-label {
+    color: @accent;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    margin-top: 4px;
+}
+
+.hsr-settings-value {
+    color: #b09a64;
+    font-size: 12px;
+    font-family: "D-DIN", sans-serif;
+    margin-bottom: 2px;
+}
+
+.hsr-settings-note {
+    color: #8a7848;
+    font-size: 11px;
+    margin-top: 6px;
+}
+
+.hsr-settings-toggle {
+    background-color: rgba(26, 24, 16, 0.76);
+    border: 1px solid #2e2a1a;
+    border-radius: 4px;
+    color: #8a7848;
+    padding: 8px;
+    font-size: 12px;
+}
+.hsr-settings-toggle:hover,
+.hsr-settings-toggle:focus-visible {
+    border-color: @accent;
+    color: #d4c5a0;
+}
+.hsr-settings-toggle:checked {
+    background-color: rgba(42, 36, 21, 0.92);
+    border-color: @accent;
+    color: @accent;
+}
+
+.hsr-settings-btn {
+    background-color: rgba(26, 24, 16, 0.76);
+    border: 1px solid #2e2a1a;
+    border-radius: 4px;
+    color: #b09a64;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+.hsr-settings-btn:hover,
+.hsr-settings-btn:focus-visible {
+    border-color: @accent;
+    color: #f0e6cc;
+}
+
+.hsr-wall-thumb {
+    background-color: rgba(26, 24, 16, 0.75);
+    border: 1px solid #2e2a1a;
+    border-radius: 5px;
+    padding: 3px;
+    min-width: 68px;
+    min-height: 46px;
+}
+.hsr-wall-thumb:hover,
+.hsr-wall-thumb:focus-visible,
+.hsr-wall-thumb.selected {
+    border-color: @accent;
+}
+
+.hsr-settings-scale trough {
+    background: rgba(26, 23, 16, 0.85);
+    border: 1px solid #2e2a1a;
+    min-height: 4px;
+}
+.hsr-settings-scale trough highlight {
+    background: @accent;
+}
+.hsr-settings-scale slider {
+    background: @accent;
+    min-width: 12px;
+    min-height: 12px;
+    border-radius: 50%;
+    border: none;
+}
+
+/* ── Sidebar (translucent so wallpaper shows underneath) ─────────────── */
+.hsr-sidebar {
+    background-color: rgba(8, 7, 6, 0.38);
+    border: none;
+    padding: 12px 7px 26px 7px;
+    min-width: 58px;
+}
+
+.hsr-sidebar-capsule {
+    background-color: rgba(8, 7, 6, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 40px 3px 16px 3px;
+    margin-top: 38px;
+}
+
+.hsr-sidebar-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    outline: none;
+    box-shadow: none;
+    padding: 6px;
+    border-radius: 2px;
+    min-width: 46px;
+    min-height: 46px;
+    opacity: 0.78;
+}
+
+.hsr-sidebar-btn:hover,
+.hsr-sidebar-btn:focus,
+.hsr-sidebar-btn:focus-visible {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    outline: none;
+    box-shadow: none;
+    opacity: 1.0;
+}
+
+.hsr-sidebar-btn.active {
+    background-color: rgba(200, 169, 110, 0.22);
+    border: 1px solid rgba(200, 169, 110, 0.45);
+    opacity: 1.0;
+}
+
+.hsr-sidebar-close {
+    opacity: 0.85;
+    padding: 6px;
+    min-width: 48px;
+    min-height: 48px;
+    background: transparent;
+    border: none;
+    transition: opacity 100ms ease;
+}
+.hsr-sidebar-close:hover,
+.hsr-sidebar-close:focus,
+.hsr-sidebar-close:focus-visible {
+    opacity: 1.0;
+    background-color: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+}
+
+.hsr-sidebar-power {
+    opacity: 0.90;
+    min-width: 48px;
+    min-height: 48px;
+}
+.hsr-sidebar-power:hover {
+    opacity: 1.0;
+}
+
+/* ── Power menu popup ────────────────────────────────────────────────── */
+.hsr-power-backdrop {
+    background-color: rgba(5, 5, 8, 0.72);
+}
+
+.hsr-power-card {
+    background-color: rgba(15, 14, 12, 0.96);
+    border: 1px solid rgba(200, 169, 110, 0.44);
+    border-radius: 6px;
+    padding: 14px 16px 16px 16px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.82);
+}
+
+.hsr-power-header {
+    margin-bottom: 2px;
+}
+
+.hsr-popup-title {
+    color: @accent;
+    font-size: 12px;
+    font-weight: bold;
+    letter-spacing: 1.6px;
+    text-transform: uppercase;
+}
+
+.hsr-popup-close {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: rgba(240, 230, 204, 0.72);
+    font-size: 14px;
+    font-weight: bold;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+}
+.hsr-popup-close:hover,
+.hsr-popup-close:focus,
+.hsr-popup-close:focus-visible {
+    color: #e06050;
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(224, 96, 80, 0.45);
+}
+
+.hsr-power-divider {
+    background-color: rgba(255, 255, 255, 0.08);
+    min-height: 1px;
+    margin: 4px 0 6px 0;
+}
+
+.hsr-power-btn {
+    background-color: rgba(24, 21, 15, 0.82);
+    border: 1px solid rgba(58, 50, 32, 0.85);
+    border-radius: 5px;
+    padding: 10px 12px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.hsr-power-btn:hover,
+.hsr-power-btn:focus,
+.hsr-power-btn:focus-visible {
+    background-color: rgba(42, 36, 21, 0.90);
+    border-color: @accent;
+}
+
+.hsr-power-btn.danger:hover,
+.hsr-power-btn.danger:focus,
+.hsr-power-btn.danger:focus-visible {
+    background-color: rgba(52, 22, 18, 0.88);
+    border-color: #e06050;
+}
+
+.hsr-power-title {
+    color: #f0e6cc;
+    font-size: 14px;
+    font-weight: bold;
+    letter-spacing: 0.4px;
+}
+
+.hsr-power-sub {
+    color: #8a7848;
+    font-size: 11px;
+}
+
+.hsr-power-btn:hover .hsr-power-sub,
+.hsr-power-btn:focus .hsr-power-sub,
+.hsr-power-btn:focus-visible .hsr-power-sub {
+    color: #cbb680;
+}
+
+/* ── Native HSR Clipboard View ───────────────────────────────────────── */
+.hsr-clip-root {
+    background: transparent;
+    padding: 14px 12px 14px 14px;
+}
+
+.hsr-clip-left {
+    min-width: 248px;
+}
+
+.hsr-clip-title {
+    color: #f0e6cc;
+    font-size: 15px;
+    font-weight: bold;
+    letter-spacing: 0.4px;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.hsr-clip-preview-title {
+    color: @accent;
+    font-size: 15px;
+    font-weight: bold;
+    letter-spacing: 0.4px;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.hsr-clip-meta-sub {
+    color: rgba(212, 197, 160, 0.78);
+    font-size: 11px;
+    margin-bottom: 4px;
+}
+
+.hsr-clip-search {
+    background-color: rgba(12, 12, 16, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 2px;
+    margin: 2px 0 4px 0;
+}
+
+.hsr-clip-search entry {
+    background: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    color: #f0e6cc;
+    font-size: 12px;
+    padding: 6px 10px;
+    min-height: 0;
+}
+
+.hsr-clip-search entry placeholder {
+    color: #7c6b48;
+}
+
+.hsr-clip-action {
+    background-color: rgba(12, 12, 16, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 3px;
+    color: #f0e6cc;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 5px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.hsr-clip-action:hover,
+.hsr-clip-action:focus,
+.hsr-clip-action:focus-visible {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.40);
+}
+
+.hsr-clip-action.active {
+    background-color: rgba(200, 169, 110, 0.26);
+    border-color: @accent;
+}
+
+.hsr-clip-action.danger {
+    background-color: rgba(224, 96, 80, 0.18);
+    border-color: rgba(224, 96, 80, 0.48);
+}
+
+.hsr-clip-action.danger:hover,
+.hsr-clip-action.danger:focus,
+.hsr-clip-action.danger:focus-visible {
+    background-color: rgba(224, 96, 80, 0.34);
+    border-color: #e06050;
+}
+
+.hsr-clip-list-scroll {
+    background: transparent;
+}
+
+.hsr-clip-row {
+    background-color: rgba(12, 12, 16, 0.44);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 0px;
+    padding: 6px 8px;
+    transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+.hsr-clip-row:hover,
+.hsr-clip-row:focus,
+.hsr-clip-row:focus-visible {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.34);
+}
+
+.hsr-clip-row.selected {
+    background-color: rgba(200, 169, 110, 0.24);
+    border-color: @accent;
+    box-shadow: inset 0 0 12px rgba(200, 169, 110, 0.12);
+}
+
+.hsr-clip-thumb {
+    background-color: rgba(8, 7, 6, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    min-width: 38px;
+    min-height: 38px;
+}
+
+.hsr-clip-row-title {
+    color: #f2f2f2;
+    font-size: 12px;
+    font-weight: bold;
+}
+
+.hsr-clip-row.selected .hsr-clip-row-title {
+    color: #ffffff;
+}
+
+.hsr-clip-row-meta {
+    color: rgba(212, 197, 160, 0.72);
+    font-size: 10px;
+}
+
+.hsr-clip-pin-badge {
+    color: @accent;
+    font-size: 10px;
+    font-weight: bold;
+}
+
+.hsr-clip-preview-box {
+    background-color: rgba(10, 10, 14, 0.58);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 2px;
+    padding: 10px;
+}
+
+.hsr-clip-textview,
+.hsr-clip-textview text {
+    background: transparent;
+    color: #f0e6cc;
+    font-size: 12px;
+}
+
+.hsr-clip-empty {
+    color: rgba(212, 197, 160, 0.65);
+    font-size: 12px;
+}
