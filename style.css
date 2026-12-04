@@ -17,6 +17,10 @@ flowboxchild {
 }
 
 /* ── Full-window overlay & backdrop ─────────────────────────────────── */
+.hsr-stage {
+    background: transparent;
+}
+
 .hsr-overlay {
     background-color: #111111;
     border: none;
@@ -548,8 +552,10 @@ flowboxchild {
 
 .hsr-sidebar-power {
     opacity: 0.90;
-    min-width: 48px;
-    min-height: 48px;
+    padding: 3px;
+    border-radius: 999px;
+    min-width: 40px;
+    min-height: 40px;
 }
 .hsr-sidebar-power:hover {
     opacity: 1.0;
@@ -557,7 +563,17 @@ flowboxchild {
 
 /* ── Power menu popup ────────────────────────────────────────────────── */
 .hsr-power-backdrop {
+    background-color: rgba(5, 5, 8, 0.0);
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hsr-power-backdrop.is-open {
     background-color: rgba(5, 5, 8, 0.72);
+}
+
+.hsr-power-backdrop.is-closing {
+    background-color: rgba(5, 5, 8, 0.0);
+    transition: background-color 150ms cubic-bezier(0.4, 0, 1, 1);
 }
 
 .hsr-power-card {

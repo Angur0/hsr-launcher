@@ -227,7 +227,7 @@ DEFAULT_FONT_SIZE = 11
 MAX_PINNED        = 4
 
 def load_settings() -> configparser.ConfigParser:
-    cfg = configparser.ConfigParser()
+    cfg = configparser.ConfigParser(interpolation=None)
     cfg["launcher"] = {
         "side":       "right",   # left | right
         "bg_path":    DEFAULT_WALLPAPER if os.path.isfile(DEFAULT_WALLPAPER) else "",
@@ -284,6 +284,30 @@ def hex_to_rgb(h: str) -> tuple[float, float, float]:
     if len(h) < 6:
         h = "c8a96e"
     return int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255
+
+
+def _clamp01(x: float) -> float:
+    """Clamp value into [0.0, 1.0]."""
+    return 0.0 if x <= 0.0 else (1.0 if x >= 1.0 else x)
+
+
+def _ease_out_cubic(t: float) -> float:
+    """Smooth deceleration curve for UI arrivals."""
+    t = _clamp01(t)
+    return 1.0 - (1.0 - t) ** 3
+
+
+def _ease_in_cubic(t: float) -> float:
+    """Snappy acceleration curve for UI dismissals."""
+    t = _clamp01(t)
+    return t ** 3
+
+
+def _ease_out_back(t: float, s: float = 1.25) -> float:
+    """Crisp HSR-style ease-out with subtle overshoot."""
+    t = _clamp01(t)
+    u = t - 1.0
+    return 1.0 + u * u * ((s + 1.0) * u + s)
 
 
 def get_disk_usage():
@@ -475,6 +499,7 @@ def find_local_wallpapers() -> list[str]:
     dirs = [
         os.path.join(CONFIG_DIR, "assets"),
         os.path.expanduser("~/.config/noctalia/wallpapers"),
+        os.path.expanduser("~/Pictures/Wallpaper"),
         os.path.expanduser("~/Pictures/Wallpapers"),
     ]
     exts = {".png", ".jpg", ".jpeg", ".webp"}
@@ -492,7 +517,35 @@ def find_local_wallpapers() -> list[str]:
     return found[:12]
 
 
-# ─── Window ───────────────────────────────────────────────────────────────────
+# ─── Layout & Window ──────────────────────────────────────────────────────────
+
+class _FixedWidthLayout(Gtk.LayoutManager):
+    """Clamp panel slot to exact PANEL_WIDTH/CLIPBOARD_WIDTH regardless of child natural width."""
+
+    def __init__(self, width: int = PANEL_WIDTH):
+        super().__init__()
+        self._width = width
+
+    def set_width(self, width: int):
+        if width != self._width:
+            self._width = width
+            self.layout_changed()
+
+    def do_measure(self, widget, orientation, for_size):
+        if orientation == Gtk.Orientation.HORIZONTAL:
+            return (self._width, self._width, -1, -1)
+        child = widget.get_first_child()
+        if child is not None and child.should_layout():
+            return child.measure(orientation, self._width)
+        return (0, 0, -1, -1)
+
+    def do_allocate(self, widget, width, height, baseline):
+        child = widget.get_first_child()
+        while child is not None:
+            if child.should_layout():
+                child.allocate(width, height, baseline, None)
+            child = child.get_next_sibling()
+
 
 class HSRLauncher(Gtk.ApplicationWindow):
 
@@ -513,6 +566,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._cfg               = load_settings()
         self._page              = "apps"
         self._closing           = False
+        self._picking_bg        = False
         self._override_provider = None
         self._bat_area          = None
         self._uptime_lbl        = None
@@ -546,11 +600,23 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._clip_pin_btn      = None
         self._clip_del_btn      = None
         self._clip_clear_btn    = None
-        self._power_actions     = []
-        self._power_idx         = 0
-        self._power_wheel       = None
-        self._power_backdrop    = None
+        self._power_actions      = []
+        self._power_idx          = 0
+        self._power_prev_idx     = 0
+        self._power_wheel        = None
+        self._power_backdrop     = None
         self._power_return_focus = None
+        self._power_tick_id      = 0
+        self._power_last_frame_us = 0
+        self._power_anim_seq     = 0
+        self._power_anim_mode    = "closed"
+        self._power_open_t       = 0.0
+        self._power_confirm_t    = 0.0
+        self._power_confirm_cmd  = None
+        self._power_wheel_angle  = -math.pi / 2.0
+        self._power_hover_t      = []
+        self._power_text_t       = 1.0
+        self._power_select_flash = 0.0
         self._app_monitors      = []
         self._reload_timer      = None
 
@@ -582,17 +648,14 @@ class HSRLauncher(Gtk.ApplicationWindow):
         Gtk4LayerShell.set_exclusive_zone(self, -1)
         Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP,    True)
         Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.BOTTOM, True)
-        self._apply_side_anchors()
-        self.set_default_size(PANEL_WIDTH, 0)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.LEFT,   True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT,  True)
 
     def _apply_side_anchors(self):
+        if not hasattr(self, "_panel_slot"):
+            return
         side = self._cfg.get("launcher", "side", fallback="right")
-        if side == "left":
-            Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.LEFT,  True)
-            Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, False)
-        else:
-            Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
-            Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.LEFT,  False)
+        self._panel_slot.set_halign(Gtk.Align.START if side == "left" else Gtk.Align.END)
 
     # ── CSS ──────────────────────────────────────────────────────────────
 
@@ -705,6 +768,9 @@ class HSRLauncher(Gtk.ApplicationWindow):
     }
 
     def _on_key(self, ctrl, keyval, keycode, state):
+        if self._power_anim_mode == "confirming":
+            return True
+
         if keyval == Gdk.KEY_Escape:
             if self._is_power_open():
                 self._close_power_popup(restore_focus=True)
@@ -747,9 +813,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
                 self._activate_power_index(self._power_idx)
                 return True
             if Gdk.KEY_1 <= keyval <= Gdk.KEY_5:
-                self._power_idx = keyval - Gdk.KEY_1
-                if self._power_wheel is not None:
-                    self._power_wheel.queue_draw()
+                self._set_power_index(keyval - Gdk.KEY_1)
                 return True
 
         if self._page == "clipboard" and not self._is_power_open():
@@ -926,9 +990,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         n = len(self._power_actions)
         if not n:
             return True
-        self._power_idx = (self._power_idx - 1 if reverse else self._power_idx + 1) % n
-        if self._power_wheel is not None:
-            self._power_wheel.queue_draw()
+        self._set_power_index((self._power_idx - 1 if reverse else self._power_idx + 1) % n)
         return True
 
     def _navigate_power(self, direction: str) -> bool:
@@ -936,11 +998,9 @@ class HSRLauncher(Gtk.ApplicationWindow):
         if not n:
             return True
         if direction in ("right", "down"):
-            self._power_idx = (self._power_idx + 1) % n
+            self._set_power_index((self._power_idx + 1) % n)
         elif direction in ("left", "up"):
-            self._power_idx = (self._power_idx - 1) % n
-        if self._power_wheel is not None:
-            self._power_wheel.queue_draw()
+            self._set_power_index((self._power_idx - 1) % n)
         return True
 
     def _navigate_settings(self, direction: str) -> bool:
@@ -963,12 +1023,16 @@ class HSRLauncher(Gtk.ApplicationWindow):
                 self._overlay.remove_css_class("anim-closing-right")
                 self._overlay.remove_css_class("anim-closing-left")
                 self._overlay.add_css_class("anim-open")
+                if self._page == "apps" and hasattr(self, "_entry"):
+                    self._entry.grab_focus()
             return False
         GLib.timeout_add(16, start)
 
     def open_animated(self):
         self._closing = False
+        self._set_wallpaper_pick_mode(False)
         self._close_power_popup(restore_focus=False)
+        self._apply_side_anchors()
         side = self._cfg.get("launcher", "side", fallback="right")
         self._overlay.remove_css_class("anim-open")
         self._overlay.remove_css_class("anim-closing-right")
@@ -1084,8 +1148,40 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._power_backdrop = self._build_power_popup()
         self._overlay.add_overlay(self._power_backdrop)
 
-        self.set_child(self._overlay)
+        self._stage = Gtk.Overlay(hexpand=True, vexpand=True)
+        self._stage.add_css_class("hsr-stage")
+        self._stage.set_overflow(Gtk.Overflow.HIDDEN)
+
+        self._outside_box = Gtk.Box(hexpand=True, vexpand=True)
+        self._outside_box.set_can_focus(False)
+        self._outside_box.set_focusable(False)
+        outside_click = Gtk.GestureClick()
+        outside_click.set_button(0)
+        outside_click.connect("pressed", self._on_outside_pressed)
+        self._outside_box.add_controller(outside_click)
+        self._stage.set_child(self._outside_box)
+
+        self._panel_layout = _FixedWidthLayout(PANEL_WIDTH)
+        self._panel_slot = Gtk.Box(
+            valign=Gtk.Align.FILL,
+            hexpand=False,
+            vexpand=True,
+        )
+        self._panel_slot.set_layout_manager(self._panel_layout)
+        self._panel_slot.append(self._overlay)
+        self._apply_side_anchors()
+        self._stage.add_overlay(self._panel_slot)
+
+        self.set_child(self._stage)
         self._populate_apps_page()
+
+    def _on_outside_pressed(self, _gesture, _n_press, _x, _y):
+        if self._closing or not self.get_visible() or self._picking_bg:
+            return
+        if self._tile_popover is not None and self._tile_popover.get_visible():
+            self._tile_popover.popdown()
+            return
+        self._quit()
 
     @staticmethod
     def _load_texture(path: str) -> Gdk.Texture | None:
@@ -1194,10 +1290,10 @@ class HSRLauncher(Gtk.ApplicationWindow):
         return False
 
     def _set_panel_width(self, width: int):
+        if hasattr(self, "_panel_layout"):
+            self._panel_layout.set_width(width)
         if hasattr(self, "_overlay"):
             self._overlay.set_size_request(width, -1)
-        self.set_default_size(width, 0)
-        self.queue_resize()
 
     def _populate_apps_page(self):
         self._clear_main()
@@ -1954,6 +2050,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         box.append(bg_btn_row)
 
         wallpapers = find_local_wallpapers()
+        self._wall_thumb_btns = []
         if wallpapers:
             thumb_flow = Gtk.FlowBox(
                 max_children_per_line=4,
@@ -1978,6 +2075,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
                 pic.set_size_request(62, 40)
                 tbtn.set_child(pic)
                 tbtn.connect("clicked", self._on_select_wallpaper, wp)
+                self._wall_thumb_btns.append((tbtn, wp))
                 thumb_flow.append(tbtn)
             box.append(thumb_flow)
 
@@ -2037,32 +2135,203 @@ class HSRLauncher(Gtk.ApplicationWindow):
     # ── Power menu popup (HSR Radial Wheel) ──────────────────────────────
 
     def _is_power_open(self) -> bool:
-        return self._power_backdrop is not None and self._power_backdrop.get_visible()
+        return (
+            self._power_backdrop is not None
+            and self._power_backdrop.get_visible()
+            and self._power_anim_mode in ("opening", "open")
+        )
+
+    def _stop_power_tick(self):
+        """Cancel any active frame-clock animation callback for the power wheel."""
+        if self._power_tick_id and self._power_wheel is not None:
+            self._power_wheel.remove_tick_callback(self._power_tick_id)
+        self._power_tick_id = 0
+        self._power_last_frame_us = 0
+
+    def _ensure_power_tick(self):
+        """Start the frame-clock tick callback if not already running."""
+        if self._power_wheel is None or self._power_tick_id:
+            return
+        self._power_last_frame_us = 0
+        self._power_tick_id = self._power_wheel.add_tick_callback(self._on_power_tick)
+
+    def _set_power_index(self, idx: int):
+        """Switch active power sector and trigger smooth wedge/text transitions."""
+        n = len(self._power_actions)
+        if not (0 <= idx < n) or idx == self._power_idx:
+            return
+        self._power_prev_idx = self._power_idx
+        self._power_idx = idx
+        self._power_text_t = 0.0
+        self._power_select_flash = 1.0
+        self._ensure_power_tick()
+        if self._power_wheel is not None:
+            self._power_wheel.queue_draw()
+
+    def _on_power_tick(self, widget: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
+        """Advance HSR radial wheel open, hover glide, confirm, and close animations."""
+        now_us = frame_clock.get_frame_time()
+        if self._power_last_frame_us == 0:
+            dt = 1.0 / 60.0
+        else:
+            dt = max(0.001, min(0.050, (now_us - self._power_last_frame_us) / 1_000_000.0))
+        self._power_last_frame_us = now_us
+
+        animating = False
+        mode = self._power_anim_mode
+
+        if mode == "opening":
+            self._power_open_t = min(1.0, self._power_open_t + dt / 0.25)
+            if self._power_open_t >= 1.0:
+                self._power_anim_mode = "open"
+            else:
+                animating = True
+        elif mode == "closing":
+            self._power_open_t = max(0.0, self._power_open_t - dt / 0.15)
+            if self._power_open_t <= 0.0:
+                self._power_anim_mode = "closed"
+                self._power_tick_id = 0
+                self._power_last_frame_us = 0
+                if self._power_backdrop is not None:
+                    self._power_backdrop.remove_css_class("is-open")
+                    self._power_backdrop.remove_css_class("is-closing")
+                    self._power_backdrop.set_visible(False)
+                return GLib.SOURCE_REMOVE
+            animating = True
+        elif mode == "confirming":
+            self._power_confirm_t = min(1.0, self._power_confirm_t + dt / 0.115)
+            if self._power_confirm_t >= 1.0:
+                cmd = self._power_confirm_cmd
+                self._power_confirm_cmd = None
+                self._power_tick_id = 0
+                self._power_last_frame_us = 0
+                if cmd:
+                    self._sidebar_action(None, cmd)
+                return GLib.SOURCE_REMOVE
+            animating = True
+
+        n = len(self._power_actions)
+        if n and mode in ("opening", "open", "confirming"):
+            step = (2.0 * math.pi) / n
+            start_base = -math.pi / 2.0
+            target_ang = start_base + self._power_idx * step
+            diff = (target_ang - self._power_wheel_angle + math.pi) % (2.0 * math.pi) - math.pi
+            if abs(diff) > 0.0012:
+                self._power_wheel_angle += diff * (1.0 - math.exp(-24.0 * dt))
+                animating = True
+            else:
+                self._power_wheel_angle = target_ang
+
+            if len(self._power_hover_t) != n:
+                self._power_hover_t = [1.0 if i == self._power_idx else 0.0 for i in range(n)]
+            for i in range(n):
+                target_h = 1.0 if i == self._power_idx else 0.0
+                dh = target_h - self._power_hover_t[i]
+                if abs(dh) > 0.004:
+                    speed = 22.0 if target_h > 0.5 else 16.0
+                    self._power_hover_t[i] += dh * (1.0 - math.exp(-speed * dt))
+                    animating = True
+                else:
+                    self._power_hover_t[i] = target_h
+
+            if self._power_text_t < 1.0:
+                self._power_text_t = min(1.0, self._power_text_t + dt / 0.135)
+                animating = True
+
+            if self._power_select_flash > 0.002:
+                self._power_select_flash = max(0.0, self._power_select_flash - dt / 0.20)
+                animating = True
+            else:
+                self._power_select_flash = 0.0
+
+        widget.queue_draw()
+        if not animating:
+            self._power_tick_id = 0
+            self._power_last_frame_us = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
 
     def _open_power_popup(self):
         if self._power_backdrop is None:
             return
+        self._power_anim_seq += 1
+        seq = self._power_anim_seq
         self._power_return_focus = self.get_focus()
+        self._power_confirm_cmd = None
+        self._power_confirm_t = 0.0
+
+        n = len(self._power_actions)
         self._power_idx = 0
-        self._power_backdrop.set_visible(True)
+        self._power_prev_idx = 0
+        self._power_text_t = 1.0
+        self._power_select_flash = 0.35
+        self._power_wheel_angle = -math.pi / 2.0
+        self._power_hover_t = [1.0 if i == 0 else 0.0 for i in range(n)]
+
+        reversing_close = (
+            self._power_anim_mode == "closing" and self._power_backdrop.get_visible()
+        )
+        if not reversing_close:
+            self._power_open_t = 0.0
+            self._power_backdrop.remove_css_class("is-open")
+            self._power_backdrop.remove_css_class("is-closing")
+            self._power_backdrop.set_visible(True)
+
+        self._power_anim_mode = "opening"
+
+        def start_backdrop():
+            if seq == self._power_anim_seq and self._power_anim_mode in ("opening", "open"):
+                self._power_backdrop.remove_css_class("is-closing")
+                self._power_backdrop.add_css_class("is-open")
+            return False
+
+        GLib.timeout_add(16, start_backdrop)
         self._power_btn.add_css_class("active")
+        self._ensure_power_tick()
         if self._power_wheel is not None:
             self._power_wheel.queue_draw()
             self._power_wheel.grab_focus()
 
     def _close_power_popup(self, restore_focus: bool = True):
+        self._power_anim_seq += 1
+        self._power_confirm_cmd = None
+        self._power_confirm_t = 0.0
         was_open = self._is_power_open()
-        if self._power_backdrop is not None:
-            self._power_backdrop.set_visible(False)
+
+        if not restore_focus:
+            self._stop_power_tick()
+            self._power_anim_mode = "closed"
+            self._power_open_t = 0.0
+            if self._power_backdrop is not None:
+                self._power_backdrop.remove_css_class("is-open")
+                self._power_backdrop.remove_css_class("is-closing")
+                self._power_backdrop.set_visible(False)
+            if hasattr(self, "_power_btn"):
+                self._power_btn.remove_css_class("active")
+            self._power_return_focus = None
+            return
+
+        if (
+            self._power_backdrop is None
+            or not self._power_backdrop.get_visible()
+            or self._power_anim_mode in ("closed", "closing")
+        ):
+            self._power_return_focus = None
+            return
+
+        self._power_anim_mode = "closing"
+        self._power_backdrop.remove_css_class("is-open")
+        self._power_backdrop.add_css_class("is-closing")
         if hasattr(self, "_power_btn"):
             self._power_btn.remove_css_class("active")
-        if restore_focus and was_open:
+        if was_open:
             prev = self._power_return_focus
             if prev is not None and prev.get_mapped():
                 prev.grab_focus()
             elif hasattr(self, "_power_btn"):
                 self._power_btn.grab_focus()
         self._power_return_focus = None
+        self._ensure_power_tick()
 
     def _toggle_power_popup(self):
         if self._is_power_open():
@@ -2071,12 +2340,23 @@ class HSRLauncher(Gtk.ApplicationWindow):
             self._open_power_popup()
 
     def _activate_power_index(self, idx: int):
+        if self._power_anim_mode in ("closing", "confirming"):
+            return
         if 0 <= idx < len(self._power_actions):
+            self._set_power_index(idx)
             _icon_file, _title, _sub, cmd = self._power_actions[idx]
-            self._sidebar_action(None, cmd)
+            self._power_anim_seq += 1
+            self._power_anim_mode = "confirming"
+            self._power_confirm_t = 0.0
+            self._power_confirm_cmd = cmd
+            self._power_select_flash = 1.0
+            if self._power_backdrop is not None:
+                self._power_backdrop.remove_css_class("is-open")
+                self._power_backdrop.add_css_class("is-closing")
+            self._ensure_power_tick()
 
     @staticmethod
-    def _load_white_svg_surface(path: str, size: int = 40) -> cairo.ImageSurface | None:
+    def _load_white_svg_surface(path: str, size: int = 80) -> cairo.ImageSurface | None:
         """Render an SVG into a pure crisp white (#ffffff) premultiplied Cairo surface."""
         try:
             png_bytes = subprocess.check_output(
@@ -2122,18 +2402,20 @@ class HSRLauncher(Gtk.ApplicationWindow):
 
         icon_size = 40
         icon_surfaces = [
-            self._load_white_svg_surface(os.path.join(SIDEBAR_ICON_DIR, fn), icon_size)
+            self._load_white_svg_surface(os.path.join(SIDEBAR_ICON_DIR, fn), icon_size * 2)
             for fn, *_ in self._power_actions
         ]
 
-        wheel_size = 384
+        wheel_size = 424
         r_outer = 166.0
         r_halo = r_outer + 22.0
+        r_wedge = r_outer + 10.0
         r_inner = 92.0
         r_icon = (r_inner + r_outer) / 2.0
         n_sec = len(self._power_actions)
         step = (2.0 * math.pi) / n_sec
         start_base = -math.pi / 2.0
+        self._power_hover_t = [1.0 if i == 0 else 0.0 for i in range(n_sec)]
 
         wheel = Gtk.DrawingArea(
             halign=Gtk.Align.CENTER,
@@ -2152,156 +2434,365 @@ class HSRLauncher(Gtk.ApplicationWindow):
             cy = wheel.get_height() / 2.0
             dx, dy = x - cx, y - cy
             dist = math.hypot(dx, dy)
-            if r_inner <= dist <= r_outer:
+            if r_inner <= dist <= r_halo:
                 ang = (math.atan2(dy, dx) - (start_base - step / 2.0)) % (2.0 * math.pi)
                 return dist, int(ang // step) % n_sec
             return dist, None
 
+        def draw_action_text(cr, cx: float, cy: float, idx: int, alpha: float, y_off: float, fscale: float):
+            if alpha <= 0.01 or not (0 <= idx < n_sec):
+                return
+            _, title, sub, _ = self._power_actions[idx]
+            cr.select_font_face("D-DIN", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(16.0 * fscale)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * alpha)
+            text = cr.text_extents(title)
+            cr.move_to(cx - text.width / 2.0 - text.x_bearing, cy + 18.0 + y_off)
+            cr.show_text(title)
+
+            cr.select_font_face("D-DIN", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(10.5 * fscale)
+            cr.set_source_rgba(0.83, 0.77, 0.63, 0.78 * alpha)
+            sext = cr.text_extents(sub)
+            cr.move_to(cx - sext.width / 2.0 - sext.x_bearing, cy + 37.0 + y_off)
+            cr.show_text(sub)
+
         def draw(da, cr, w, h):
+            mode = self._power_anim_mode
+            if mode == "closed":
+                return
+
             cx, cy = w / 2.0, h / 2.0
             accent_rgb = hex_to_rgb(self._accent)
             fscale = self._get_font_size() / DEFAULT_FONT_SIZE
 
-            # Soft blurry outer perimeter halo & feathered dark frosted ring
-            ring_grad = cairo.RadialGradient(cx, cy, r_inner, cx, cy, r_halo)
-            ring_grad.add_color_stop_rgba(0.00, 0.12, 0.13, 0.17, 0.92)
-            ring_grad.add_color_stop_rgba(0.45, 0.09, 0.10, 0.14, 0.86)
-            ring_grad.add_color_stop_rgba(0.68, 0.07, 0.08, 0.11, 0.68)
-            ring_grad.add_color_stop_rgba(0.84, 0.05, 0.06, 0.09, 0.28)
-            ring_grad.add_color_stop_rgba(1.00, 0.04, 0.05, 0.08, 0.00)
-            cr.new_path()
-            cr.arc(cx, cy, r_halo, 0, 2.0 * math.pi)
-            cr.arc_negative(cx, cy, r_inner, 2.0 * math.pi, 0)
-            cr.close_path()
-            cr.set_source(ring_grad)
-            cr.fill()
+            p = self._power_open_t
+            confirm_boost = 0.0
+            global_alpha = 1.0
+            open_sweep = 0.0
 
-            # Draw selected/active golden wedge with feathered outer perimeter + inner white arc
-            r_wedge = r_outer + 10.0
-            for i in range(n_sec):
-                mid = start_base + i * step
-                a0 = mid - step / 2.0
-                a1 = mid + step / 2.0
-                if i == self._power_idx:
-                    wg = cairo.RadialGradient(cx, cy, r_inner, cx, cy, r_wedge)
-                    wg.add_color_stop_rgba(0.00, 0.88, 0.75, 0.45, 0.90)
-                    wg.add_color_stop_rgba(0.55, 0.78, 0.65, 0.36, 0.72)
-                    wg.add_color_stop_rgba(0.82, 0.68, 0.56, 0.30, 0.34)
+            if mode == "closing":
+                c = 1.0 - p
+                ce = _ease_in_cubic(c)
+                ce_out = _ease_out_cubic(c)
+                hub_scale = 1.0 - 0.22 * ce
+                hub_alpha = 1.0 - ce_out
+                ring_scale = 1.0 - 0.24 * ce
+                ring_rot = 0.14 * ce_out
+                ring_alpha = 1.0 - ce_out
+                wedge_e = max(0.0, 1.0 - 1.15 * ce_out)
+                med_e = 1.0 - 0.30 * ce
+                arrow_e = max(0.0, 1.0 - 1.2 * ce_out)
+                text_p = max(0.0, 1.0 - 1.4 * ce_out)
+                global_alpha = 1.0 - ce_out
+            elif mode == "confirming":
+                cf = self._power_confirm_t
+                confirm_boost = math.sin(min(1.0, cf / 0.65) * math.pi)
+                punch = 1.0 + 0.045 * math.sin(cf * math.pi * 0.8)
+                hub_scale = punch
+                hub_alpha = 1.0
+                ring_scale = punch
+                ring_rot = 0.0
+                ring_alpha = 1.0
+                wedge_e = 1.0
+                med_e = 1.0 + 0.08 * confirm_boost
+                arrow_e = 1.0
+                text_p = 1.0
+                global_alpha = 1.0 - _ease_in_cubic(_clamp01((cf - 0.35) / 0.65))
+            else:
+                hub_p = _clamp01(p / 0.72)
+                hub_scale = 0.68 + 0.32 * _ease_out_back(hub_p, 1.25)
+                hub_alpha = _ease_out_cubic(_clamp01(p / 0.42))
+                ring_p = _clamp01((p - 0.05) / 0.80)
+                ring_e = _ease_out_cubic(ring_p)
+                ring_scale = 0.72 + 0.28 * ring_e
+                ring_rot = -0.22 * (1.0 - ring_e)
+                ring_alpha = _ease_out_cubic(_clamp01((p - 0.03) / 0.45))
+                wedge_e = _ease_out_cubic(_clamp01((p - 0.10) / 0.78))
+                med_e = _ease_out_back(_clamp01((p - 0.08) / 0.68), 1.35)
+                arrow_e = _ease_out_back(_clamp01((p - 0.16) / 0.68), 1.20)
+                text_p = _ease_out_cubic(_clamp01((p - 0.16) / 0.64))
+                if mode == "opening" and 0.04 < p < 0.94:
+                    open_sweep = math.sin(_clamp01((p - 0.04) / 0.90) * math.pi)
+
+            if global_alpha <= 0.005:
+                return
+
+            # Outer frosted ring, cardinal dots, and golden gliding wedge
+            ring_op = ring_alpha * global_alpha
+            if ring_op > 0.005:
+                cr.save()
+                cr.translate(cx, cy)
+                cr.rotate(ring_rot)
+                cr.scale(ring_scale, ring_scale)
+                cr.translate(-cx, -cy)
+
+                ring_grad = cairo.RadialGradient(cx, cy, r_inner, cx, cy, r_halo)
+                ring_grad.add_color_stop_rgba(0.00, 0.12, 0.13, 0.17, 0.92 * ring_op)
+                ring_grad.add_color_stop_rgba(0.45, 0.09, 0.10, 0.14, 0.86 * ring_op)
+                ring_grad.add_color_stop_rgba(0.68, 0.07, 0.08, 0.11, 0.68 * ring_op)
+                ring_grad.add_color_stop_rgba(0.84, 0.05, 0.06, 0.09, 0.28 * ring_op)
+                ring_grad.add_color_stop_rgba(1.00, 0.04, 0.05, 0.08, 0.00)
+                cr.new_path()
+                cr.arc(cx, cy, r_halo, 0, 2.0 * math.pi)
+                cr.arc_negative(cx, cy, r_inner, 2.0 * math.pi, 0)
+                cr.close_path()
+                cr.set_source(ring_grad)
+                cr.fill()
+
+                # Brief HSR holographic outer-rim dual sweep arcs during open animation
+                if open_sweep > 0.01:
+                    sweep_span = math.pi * wedge_e
+                    cr.set_line_width(1.25)
+                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                    cr.set_source_rgba(*accent_rgb, 0.36 * open_sweep * ring_op)
+                    cr.arc(cx, cy, r_outer + 2.0, start_base, start_base + sweep_span)
+                    cr.stroke()
+                    cr.arc(cx, cy, r_outer + 2.0, start_base + math.pi, start_base + math.pi + sweep_span)
+                    cr.stroke()
+
+                # Gliding golden selection wedge + white inner-rim indicator arc
+                if wedge_e > 0.02:
+                    half_span = (step / 2.0) * (0.28 + 0.72 * wedge_e)
+                    a0 = self._power_wheel_angle - half_span
+                    a1 = self._power_wheel_angle + half_span
+                    r_w_cur = r_inner + (r_wedge - r_inner) * (0.25 + 0.75 * wedge_e)
+                    flash = max(self._power_select_flash * 0.45, confirm_boost * 0.90)
+                    w_alpha = min(1.0, wedge_e) * ring_op
+
+                    wg = cairo.RadialGradient(cx, cy, r_inner, cx, cy, r_w_cur)
+                    wg.add_color_stop_rgba(
+                        0.00,
+                        0.88 + 0.11 * flash, 0.75 + 0.16 * flash, 0.45 + 0.25 * flash,
+                        min(1.0, (0.90 + 0.08 * flash) * w_alpha),
+                    )
+                    wg.add_color_stop_rgba(
+                        0.55,
+                        0.78 + 0.14 * flash, 0.65 + 0.16 * flash, 0.36 + 0.20 * flash,
+                        min(1.0, (0.72 + 0.12 * flash) * w_alpha),
+                    )
+                    wg.add_color_stop_rgba(0.82, 0.68, 0.56, 0.30, 0.34 * w_alpha)
                     wg.add_color_stop_rgba(1.00, 0.58, 0.48, 0.26, 0.00)
                     cr.new_path()
-                    cr.arc(cx, cy, r_wedge, a0, a1)
+                    cr.arc(cx, cy, r_w_cur, a0, a1)
                     cr.arc_negative(cx, cy, r_inner, a1, a0)
                     cr.close_path()
                     cr.set_source(wg)
                     cr.fill()
 
-                    # Bright white inner-rim indicator arc (matches HSR wheel)
-                    cr.set_line_width(4.5)
-                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
-                    cr.arc(cx, cy, r_inner + 4.0, a0 + 0.04, a1 - 0.04)
-                    cr.stroke()
+                    if a1 - a0 > 0.09:
+                        arc_a0, arc_a1 = a0 + 0.04, a1 - 0.04
+                        if flash > 0.02:
+                            cr.set_line_width(9.0)
+                            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                            cr.set_source_rgba(*accent_rgb, 0.30 * flash * w_alpha)
+                            cr.arc(cx, cy, r_inner + 4.0, arc_a0, arc_a1)
+                            cr.stroke()
 
-            # Subtle 4 cardinal dots near outer perimeter
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.75)
-            for ang in (-math.pi / 2.0, 0.0, math.pi / 2.0, math.pi):
-                cr.arc(cx + (r_outer - 2.0) * math.cos(ang), cy + (r_outer - 2.0) * math.sin(ang), 2.1, 0, 2.0 * math.pi)
-                cr.fill()
+                        cr.set_line_width(4.5 + 1.2 * flash)
+                        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * w_alpha)
+                        cr.arc(cx, cy, r_inner + 4.0, arc_a0, arc_a1)
+                        cr.stroke()
 
-            # Crisp white sector icons
+                # Subtle 4 cardinal dots near outer perimeter
+                dot_scale = 0.35 + 0.65 * min(1.0, ring_scale)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.75 * ring_op)
+                for ang in (-math.pi / 2.0, 0.0, math.pi / 2.0, math.pi):
+                    cr.arc(
+                        cx + (r_outer - 2.0) * math.cos(ang),
+                        cy + (r_outer - 2.0) * math.sin(ang),
+                        2.1 * dot_scale, 0, 2.0 * math.pi,
+                    )
+                    cr.fill()
+
+                cr.restore()
+
+            # Crisp white sector icons (staggered radial pop-in & smooth hover lift)
+            hover_list = self._power_hover_t if len(self._power_hover_t) == n_sec else [0.0] * n_sec
             for i in range(n_sec):
                 surf = icon_surfaces[i]
                 if surf is None:
                     continue
-                mid = start_base + i * step
-                ix = cx + r_icon * math.cos(mid) - icon_size / 2.0
-                iy = cy + r_icon * math.sin(mid) - icon_size / 2.0
-                cr.set_source_surface(surf, ix, iy)
-                cr.paint_with_alpha(1.0 if i == self._power_idx else 0.92)
+                if mode == "closing":
+                    c_val = 1.0 - p
+                    ie = 1.0 - 0.26 * _ease_in_cubic(c_val)
+                    ia = 1.0 - _ease_out_cubic(c_val)
+                elif mode == "confirming":
+                    ie = 1.0
+                    ia = 1.0
+                else:
+                    delay = i * 0.052
+                    ti = _clamp01((p - 0.10 - delay) / 0.56)
+                    ie = _ease_out_back(ti, 1.32)
+                    ia = _ease_out_cubic(_clamp01((p - 0.10 - delay) / 0.34))
+
+                alpha = ia * global_alpha
+                if alpha <= 0.01:
+                    continue
+
+                ht = hover_list[i]
+                mid = start_base + i * step + ring_rot
+                r_cur = (r_inner + 10.0 + (r_icon - r_inner - 10.0) * ie) * ring_scale + 4.5 * ht
+                icx = cx + r_cur * math.cos(mid)
+                icy = cy + r_cur * math.sin(mid)
+                c_pop = 0.10 * confirm_boost if i == self._power_idx else 0.0
+                icon_scale = (0.58 + 0.42 * ie) * (1.0 + 0.16 * ht + c_pop)
+
+                if ht > 0.02:
+                    aura = cairo.RadialGradient(icx, icy, 2.0, icx, icy, 28.0 * icon_scale)
+                    aura.add_color_stop_rgba(0.0, 1.0, 0.94, 0.78, 0.24 * ht * alpha)
+                    aura.add_color_stop_rgba(1.0, 1.0, 0.94, 0.78, 0.00)
+                    cr.arc(icx, icy, 28.0 * icon_scale, 0, 2.0 * math.pi)
+                    cr.set_source(aura)
+                    cr.fill()
+
+                cr.save()
+                cr.translate(icx, icy)
+                draw_scale = (icon_size / float(max(1, surf.get_width()))) * icon_scale
+                cr.scale(draw_scale, draw_scale)
+                cr.set_source_surface(surf, -surf.get_width() / 2.0, -surf.get_height() / 2.0)
+                cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+                cr.paint_with_alpha(alpha * (0.80 + 0.20 * ht))
+                cr.restore()
 
             # Inner hub circle
-            hub_grad = cairo.RadialGradient(cx - 24, cy - 28, 12, cx, cy, r_inner)
-            hub_grad.add_color_stop_rgba(0.0, 0.22, 0.23, 0.27, 0.95)
-            hub_grad.add_color_stop_rgba(1.0, 0.09, 0.10, 0.13, 0.96)
-            cr.arc(cx, cy, r_inner, 0, 2.0 * math.pi)
-            cr.set_source(hub_grad)
-            cr.fill()
-
-            cr.set_line_width(1.6)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.50)
-            cr.arc(cx, cy, r_inner, 0, 2.0 * math.pi)
-            cr.stroke()
-
-            cr.set_line_width(1.0)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
-            cr.arc(cx, cy, r_inner - 6.0, 0, 2.0 * math.pi)
-            cr.stroke()
-
-            # Center confirm medallion + 4 cardinal gold arrows (like HSR wheel center)
-            my = cy - 22.0
-            cr.set_source_rgba(0.05, 0.05, 0.06, 0.96)
-            cr.arc(cx, my, 15.0, 0, 2.0 * math.pi)
-            cr.fill()
-            cr.set_line_width(1.6)
-            cr.set_source_rgba(*accent_rgb, 0.92)
-            cr.arc(cx, my, 15.0, 0, 2.0 * math.pi)
-            cr.stroke()
-
-            cr.set_source_rgba(*accent_rgb, 0.92)
-            for ang in (-math.pi / 2.0, 0.0, math.pi / 2.0, math.pi):
-                ca, sa = math.cos(ang), math.sin(ang)
-                px, py = -sa, ca
-                tip = 23.0
-                base = 18.0
-                hw = 3.2
-                cr.move_to(cx + tip * ca, my + tip * sa)
-                cr.line_to(cx + base * ca + hw * px, my + base * sa + hw * py)
-                cr.line_to(cx + base * ca - hw * px, my + base * sa - hw * py)
-                cr.close_path()
+            hub_op = hub_alpha * global_alpha
+            if hub_op > 0.005:
+                r_hub = r_inner * hub_scale
+                hub_grad = cairo.RadialGradient(
+                    cx - 24.0 * hub_scale, cy - 28.0 * hub_scale, 12.0 * hub_scale,
+                    cx, cy, r_hub,
+                )
+                hub_grad.add_color_stop_rgba(0.0, 0.22, 0.23, 0.27, 0.95 * hub_op)
+                hub_grad.add_color_stop_rgba(1.0, 0.09, 0.10, 0.13, 0.96 * hub_op)
+                cr.arc(cx, cy, r_hub, 0, 2.0 * math.pi)
+                cr.set_source(hub_grad)
                 cr.fill()
 
-            cr.select_font_face("D-DIN", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(13.0 * fscale)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
-            key_txt = "⏎"
-            kext = cr.text_extents(key_txt)
-            cr.move_to(cx - kext.width / 2.0 - kext.x_bearing, my - kext.height / 2.0 - kext.y_bearing)
-            cr.show_text(key_txt)
+                cr.set_line_width(1.6)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.50 * hub_op)
+                cr.arc(cx, cy, r_hub, 0, 2.0 * math.pi)
+                cr.stroke()
 
-            # Active action title & subtitle centered inside hub
-            if 0 <= self._power_idx < n_sec:
-                _, title, sub, _ = self._power_actions[self._power_idx]
-                cr.select_font_face("D-DIN", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                cr.set_font_size(16.0 * fscale)
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
-                text = cr.text_extents(title)
-                cr.move_to(cx - text.width / 2.0 - text.x_bearing, cy + 18.0)
-                cr.show_text(title)
+                if r_hub > 12.0:
+                    cr.set_line_width(1.0)
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * hub_op)
+                    cr.arc(cx, cy, r_hub - 6.0, 0, 2.0 * math.pi)
+                    cr.stroke()
 
-                cr.select_font_face("D-DIN", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-                cr.set_font_size(10.5 * fscale)
-                cr.set_source_rgba(0.83, 0.77, 0.63, 0.78)
-                sext = cr.text_extents(sub)
-                cr.move_to(cx - sext.width / 2.0 - sext.x_bearing, cy + 37.0)
-                cr.show_text(sub)
+            # Center confirm medallion + 4 cardinal gold arrows + active compass arc
+            med_op = _clamp01(med_e) * global_alpha
+            my = cy - 22.0 * hub_scale
+            if med_op > 0.01:
+                r_med = 15.0 * max(0.35, med_e)
+                cr.set_source_rgba(0.05, 0.05, 0.06, 0.96 * med_op)
+                cr.arc(cx, my, r_med, 0, 2.0 * math.pi)
+                cr.fill()
+                cr.set_line_width(1.6)
+                cr.set_source_rgba(*accent_rgb, 0.92 * med_op)
+                cr.arc(cx, my, r_med, 0, 2.0 * math.pi)
+                cr.stroke()
+
+                # Rotating directional gold compass arc tracking the active wedge angle
+                cr.set_line_width(2.6)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_source_rgba(
+                    min(1.0, accent_rgb[0] + 0.18),
+                    min(1.0, accent_rgb[1] + 0.18),
+                    min(1.0, accent_rgb[2] + 0.15),
+                    0.95 * med_op,
+                )
+                cr.arc(cx, my, r_med, self._power_wheel_angle - 0.52, self._power_wheel_angle + 0.52)
+                cr.stroke()
+
+                if arrow_e > 0.01:
+                    for ang in (-math.pi / 2.0, 0.0, math.pi / 2.0, math.pi):
+                        align = max(0.0, math.cos(ang - self._power_wheel_angle)) ** 2
+                        ca, sa = math.cos(ang), math.sin(ang)
+                        px_v, py_v = -sa, ca
+                        base = 9.0 + 9.0 * arrow_e + 1.8 * align
+                        tip = base + 5.0 + 0.8 * align
+                        hw = 3.2
+                        cr.set_source_rgba(
+                            *accent_rgb,
+                            (0.76 + 0.24 * align) * _clamp01(arrow_e) * global_alpha,
+                        )
+                        cr.move_to(cx + tip * ca, my + tip * sa)
+                        cr.line_to(cx + base * ca + hw * px_v, my + base * sa + hw * py_v)
+                        cr.line_to(cx + base * ca - hw * px_v, my + base * sa - hw * py_v)
+                        cr.close_path()
+                        cr.fill()
+
+                # Crisp vector return glyph (avoids missing-glyph tofu box in D-DIN)
+                s = max(0.4, min(1.1, med_e))
+                cr.save()
+                cr.translate(cx, my)
+                cr.scale(s, s)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.95 * med_op)
+                cr.set_line_width(1.8)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                # Stem + horizontal return shaft
+                cr.move_to(4.2, -3.6)
+                cr.line_to(4.2, 1.8)
+                cr.line_to(-4.2, 1.8)
+                cr.stroke()
+                # Left-pointing arrowhead
+                cr.move_to(-1.5, -1.0)
+                cr.line_to(-4.5, 1.8)
+                cr.line_to(-1.5, 4.6)
+                cr.stroke()
+                cr.restore()
+
+            # Active action title & subtitle centered inside hub (crossfaded on switch)
+            txt_alpha = text_p * global_alpha
+            if txt_alpha > 0.01:
+                base_slide = 7.0 * (1.0 - text_p)
+                tt = self._power_text_t
+                if tt < 1.0 and self._power_prev_idx != self._power_idx:
+                    out_t = _clamp01(tt / 0.45)
+                    in_t = _clamp01((tt - 0.38) / 0.62)
+                    if out_t < 1.0:
+                        oe = _ease_out_cubic(out_t)
+                        draw_action_text(
+                            cr, cx, cy,
+                            self._power_prev_idx,
+                            (1.0 - oe) * txt_alpha,
+                            base_slide - 5.0 * oe,
+                            fscale,
+                        )
+                    if in_t > 0.0:
+                        ie = _ease_out_cubic(in_t)
+                        draw_action_text(
+                            cr, cx, cy,
+                            self._power_idx,
+                            ie * txt_alpha,
+                            base_slide + 6.0 * (1.0 - ie),
+                            fscale,
+                        )
+                else:
+                    draw_action_text(cr, cx, cy, self._power_idx, txt_alpha, base_slide, fscale)
 
         wheel.set_draw_func(draw)
 
         motion = Gtk.EventControllerMotion()
         def on_motion(_m, x, y):
+            if self._power_anim_mode in ("closing", "confirming"):
+                return
             _dist, sec = point_to_sector(x, y)
-            if sec is not None and sec != self._power_idx:
-                self._power_idx = sec
-                wheel.queue_draw()
+            if sec is not None:
+                self._set_power_index(sec)
         motion.connect("motion", on_motion)
         wheel.add_controller(motion)
 
         wclick = Gtk.GestureClick()
         wclick.set_button(1)
         def on_wheel_press(_g, _n_press, x, y):
+            if self._power_anim_mode in ("closing", "confirming"):
+                return
             dist, sec = point_to_sector(x, y)
             if sec is not None:
-                self._power_idx = sec
                 self._activate_power_index(sec)
             elif dist < r_inner:
                 self._activate_power_index(self._power_idx)
@@ -2312,6 +2803,8 @@ class HSRLauncher(Gtk.ApplicationWindow):
 
         bg_click = Gtk.GestureClick()
         def on_backdrop_press(_g, _n_press, x, y):
+            if self._power_anim_mode in ("closing", "confirming"):
+                return
             target = backdrop.pick(x, y, Gtk.PickFlags.DEFAULT)
             if target is None or (target is not wheel and not target.is_ancestor(wheel)):
                 self._close_power_popup(restore_focus=True)
@@ -2944,6 +3437,34 @@ class HSRLauncher(Gtk.ApplicationWindow):
             self._apply_side_anchors()
             self._apply_side_layout()
 
+    def _set_wallpaper_pick_mode(self, active: bool):
+        """Drop launcher below normal windows and pass through outside clicks while FileDialog is open."""
+        self._picking_bg = active
+        if active:
+            Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.BOTTOM)
+            Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+        else:
+            Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+
+        surf = self.get_surface()
+        if surf is None:
+            return
+        if active and hasattr(self, "_panel_slot") and hasattr(self, "_stage"):
+            ok, bounds = self._panel_slot.compute_bounds(self._stage)
+            if ok and bounds.get_width() > 0 and bounds.get_height() > 0:
+                rect = cairo.RectangleInt(
+                    int(bounds.get_x()),
+                    int(bounds.get_y()),
+                    int(math.ceil(bounds.get_width())),
+                    int(math.ceil(bounds.get_height())),
+                )
+                surf.set_input_region(cairo.Region(rect))
+                return
+            surf.set_input_region(cairo.Region())
+        else:
+            surf.set_input_region(None)
+
     def _on_pick_bg(self, btn):
         dialog = Gtk.FileDialog.new()
         dialog.set_title("Choose wallpaper")
@@ -2956,25 +3477,41 @@ class HSRLauncher(Gtk.ApplicationWindow):
         filters.append(f)
         dialog.set_filters(filters)
 
-        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.TOP)
-        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+        self._bg_dialog = dialog
+        self._set_wallpaper_pick_mode(True)
         dialog.open(None, None, self._on_bg_chosen)
 
     def _on_bg_chosen(self, dialog, result):
-        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
-        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+        self._bg_dialog = None
+        self._set_wallpaper_pick_mode(False)
         try:
             file = dialog.open_finish(result)
-            if file:
-                self._on_select_wallpaper(None, file.get_path())
-        except Exception:
-            pass
+        except GLib.Error as e:
+            if not e.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                print(f"[hsr-launcher] wallpaper picker error: {e.message}")
+            return
+        except Exception as e:
+            print(f"[hsr-launcher] wallpaper picker error: {e}")
+            return
+
+        if file is not None:
+            path = file.get_path()
+            if path:
+                self._on_select_wallpaper(None, path)
+
+    def _sync_wall_thumb_selection(self, active_path: str):
+        for tbtn, wp in getattr(self, "_wall_thumb_btns", []):
+            if wp == active_path:
+                tbtn.add_css_class("selected")
+            else:
+                tbtn.remove_css_class("selected")
 
     def _on_select_wallpaper(self, btn, path: str):
         self._cfg["launcher"]["bg_path"] = path
         save_settings(self._cfg)
         if hasattr(self, "_bg_path_lbl"):
             self._bg_path_lbl.set_label(os.path.basename(path))
+        self._sync_wall_thumb_selection(path)
         self._apply_background()
 
     def _on_clear_bg(self, btn):
@@ -2982,6 +3519,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         save_settings(self._cfg)
         if hasattr(self, "_bg_path_lbl"):
             self._bg_path_lbl.set_label("None (default)")
+        self._sync_wall_thumb_selection("")
         self._apply_background()
 
     def _on_opacity_changed(self, scale):

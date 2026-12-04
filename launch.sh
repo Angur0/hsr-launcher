@@ -8,5 +8,6 @@ if [[ "${1:-}" != "--daemon" ]]; then
 fi
 
 # Cold start: preload libgtk4-layer-shell before libwayland-client.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 exec env LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so \
-    python3 /home/mirrormira/.config/hsr-launcher/hsr_launcher.py "$@"
+    python3 "${SCRIPT_DIR}/hsr_launcher.py" "$@"
