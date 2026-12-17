@@ -1,0 +1,312 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["telethon>=1.36,<2"]
+# ///
+"""pcbot: send commands to your Telegram WoL bot from the terminal, as yourself.
+
+The ESP32 only obeys messages from your own Telegram account, so this logs in as you
+(Telegram user API) and talks to the bot like the Telegram app does.
+
+  pcbot login        one-time login (needs api_id/api_hash from https://my.telegram.org)
+  pcbot wake         send /wake
+  pcbot wakewait     send /wakewait and wait until the PC is online
+  pcbot status       send /status (exit 0 = online, 1 = offline)
+  pcbot shutdown     ask to confirm, then send /shutdown and the bot's yes reply
+  pcbot reboot       ask to confirm, then send /reboot and the bot's yes reply
+  pcbot send TEXT    send any text/command and print the first reply
+  pcbot whoami       show which Telegram account is logged in
+  pcbot logout       end this login and delete the saved session
+
+Exit codes: 0 ok, 1 negative result, 2 usage/setup problem, 3 no reply in time.
+"""
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from telethon import TelegramClient, events, errors
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "pcbot"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+SESSION_PATH = CONFIG_DIR / "session"
+DEFAULT_BOT = "mirawolbot"
+
+FAIL_PREFIXES = ("❌", "⚠", "⛔", "🔒", "⌛")
+
+
+def die(message: str, code: int = 2) -> None:
+    print(f"pcbot: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def secure_config_dir() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CONFIG_DIR, 0o700)
+    for p in CONFIG_DIR.glob("session*"):
+        os.chmod(p, 0o600)
+
+
+def load_config() -> tuple[str | None, str | None, str]:
+    cfg: dict = {}
+    if CONFIG_PATH.exists():
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            die(f"cannot read {CONFIG_PATH}: {e}")
+    api_id = os.environ.get("PCBOT_API_ID") or cfg.get("api_id")
+    api_hash = os.environ.get("PCBOT_API_HASH") or cfg.get("api_hash")
+    bot = (os.environ.get("PCBOT_BOT") or cfg.get("bot") or DEFAULT_BOT).lstrip("@")
+    return (str(api_id) if api_id else None), api_hash, bot
+
+
+def save_config(api_id: str, api_hash: str, bot: str) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CONFIG_DIR, 0o700)
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"api_id": int(api_id), "api_hash": api_hash, "bot": bot}, f, indent=2)
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+def notify(text: str) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "pcbot", "PC remote", text], check=False)
+
+
+def is_failure(text: str) -> bool:
+    return text.startswith(FAIL_PREFIXES)
+
+
+class BotChat:
+    """Sends messages to the bot and collects its replies as they arrive."""
+
+    def __init__(self, client: TelegramClient, bot: str):
+        self.client = client
+        self.bot = bot
+        self.entity = None
+        self.queue: asyncio.Queue = asyncio.Queue()
+
+    async def start(self) -> None:
+        try:
+            self.entity = await self.client.get_entity(self.bot)
+        except (ValueError, errors.UsernameNotOccupiedError, errors.UsernameInvalidError):
+            die(f"cannot find Telegram bot @{self.bot}")
+        self.client.add_event_handler(
+            self._on_message, events.NewMessage(incoming=True, from_users=self.entity)
+        )
+
+    async def _on_message(self, event) -> None:
+        self.queue.put_nowait(event.message)
+
+    async def send(self, text: str) -> None:
+        await self.client.send_message(self.entity, text)
+
+    async def wait(self, timeout: float, is_final) -> tuple[list, bool]:
+        """Print replies until is_final(text) is true. Returns (messages, finished)."""
+        deadline = time.monotonic() + timeout
+        got = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return got, False
+            try:
+                msg = await asyncio.wait_for(self.queue.get(), remaining)
+            except asyncio.TimeoutError:
+                return got, False
+            got.append(msg)
+            print(msg.raw_text, flush=True)
+            if "Not authorized" in msg.raw_text:
+                print("pcbot: this Telegram account is not allowed by the ESP32 "
+                      "(log in with the account whose chat ID is in secrets.h).", file=sys.stderr)
+            if is_final(msg):
+                return got, True
+
+
+def finish(args, got: list, finished: bool, ok) -> int:
+    if not finished:
+        print("pcbot: no reply from the bot in time (is the ESP32 online?)", file=sys.stderr)
+        if args.notify:
+            notify("No reply from the bot")
+        return 3
+    last = got[-1].raw_text
+    if args.notify:
+        notify(last)
+    return 0 if ok(last) else 1
+
+
+async def simple_command(chat: BotChat, args, text: str, timeout: float, is_final, ok) -> int:
+    await chat.send(text)
+    got, finished = await chat.wait(timeout, is_final)
+    return finish(args, got, finished, ok)
+
+
+POWER_ACTIONS = {
+    # command: (terminal question, success text the bot sends, seconds to wait for the result)
+    "shutdown": ("Shut down the PC now? [y/N] ", "⚫ PC is now OFFLINE", 150),
+    "reboot":   ("Reboot the PC now? [y/N] ",    "🟢 PC is back ONLINE", 360),
+}
+
+
+async def do_power(chat: BotChat, args) -> int:
+    question, success, wait_s = POWER_ACTIONS[args.command]
+    # The bot only waits 5 seconds for "yes", so confirm in the terminal first.
+    if not args.yes:
+        if not sys.stdin.isatty():
+            die("not a terminal: pass --yes to confirm")
+        answer = input(question).strip().lower()
+        if answer not in ("y", "yes"):
+            print("Cancelled.")
+            return 1
+
+    await chat.send("/" + args.command)
+    got, finished = await chat.wait(20, lambda m: True)
+    if not finished:
+        return finish(args, got, False, None)
+
+    if 'Reply "yes"' not in got[0].raw_text:      # e.g. "PC is already OFFLINE" or an error
+        # Shutting down a PC that is already off is the desired end state; rebooting is not.
+        ok = (lambda t: not is_failure(t)) if args.command == "shutdown" else (lambda t: False)
+        return finish(args, got, True, ok)
+
+    await chat.send("yes")
+
+    def final(m) -> bool:
+        t = m.raw_text
+        return t.startswith(success) or is_failure(t)
+
+    got, finished = await chat.wait(wait_s, final)
+    return finish(args, got, finished, lambda t: t.startswith(success))
+
+
+async def do_login(args) -> int:
+    api_id, api_hash, bot = load_config()
+    if not api_id or not api_hash:
+        print("Get your api_id and api_hash at https://my.telegram.org -> API development tools.")
+        api_id = input("api_id: ").strip()
+        api_hash = getpass.getpass("api_hash (hidden): ").strip()
+        if not api_id.isdigit() or not api_hash:
+            die("api_id must be a number and api_hash cannot be empty")
+    if args.bot:
+        bot = args.bot.lstrip("@")
+    save_config(api_id, api_hash, bot)
+
+    client = TelegramClient(str(SESSION_PATH), int(api_id), api_hash)
+    await client.start()                  # asks for phone, login code, and 2FA password if set
+    me = await client.get_me()
+    secure_config_dir()
+    print(f"Logged in as {me.first_name} (id {me.id}). Bot: @{bot}")
+    await client.disconnect()
+    return 0
+
+
+async def do_logout(args) -> int:
+    api_id, api_hash, _ = load_config()
+    if api_id and api_hash and any(CONFIG_DIR.glob("session*")):
+        client = TelegramClient(str(SESSION_PATH), int(api_id), api_hash)
+        await client.connect()
+        try:
+            if await client.is_user_authorized():
+                await client.log_out()
+        finally:
+            await client.disconnect()
+    for p in CONFIG_DIR.glob("session*"):
+        p.unlink(missing_ok=True)
+    print("Logged out and removed the saved session.")
+    return 0
+
+
+async def run(args) -> int:
+    if args.command == "login":
+        return await do_login(args)
+    if args.command == "logout":
+        return await do_logout(args)
+
+    api_id, api_hash, bot = load_config()
+    if not api_id or not api_hash:
+        die("not set up yet. Run: pcbot login")
+    client = TelegramClient(str(SESSION_PATH), int(api_id), api_hash)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            die("not logged in. Run: pcbot login")
+        secure_config_dir()
+
+        if args.command == "whoami":
+            me = await client.get_me()
+            print(f"{me.first_name} (id {me.id}) -> @{bot}")
+            return 0
+
+        chat = BotChat(client, bot)
+        await chat.start()
+
+        if args.command == "wake":
+            return await simple_command(chat, args, "/wake", 20,
+                                        lambda m: True, lambda t: not is_failure(t))
+        if args.command == "status":
+            return await simple_command(chat, args, "/status", 20,
+                                        lambda m: True, lambda t: t.startswith("🟢"))
+        if args.command == "wakewait":
+            return await simple_command(
+                chat, args, "/wakewait", args.timeout,
+                lambda m: m.raw_text.startswith("🟢") or is_failure(m.raw_text),
+                lambda t: t.startswith("🟢"))
+        if args.command in POWER_ACTIONS:
+            return await do_power(chat, args)
+        if args.command == "send":
+            return await simple_command(chat, args, " ".join(args.text), 20,
+                                        lambda m: True, lambda t: not is_failure(t))
+    finally:
+        await client.disconnect()
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pcbot", description="Control your PC through your Telegram WoL bot.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    login = sub.add_parser("login", help="log in to Telegram (one time)")
+    login.add_argument("--bot", help="bot username (default: %s)" % DEFAULT_BOT)
+    sub.add_parser("logout", help="end the login and delete the session")
+    sub.add_parser("whoami", help="show the logged-in account")
+
+    for name, helptext in (("wake", "send the magic packet"),
+                           ("status", "is the PC online? (exit 0 = online)")):
+        c = sub.add_parser(name, help=helptext)
+        c.add_argument("--notify", action="store_true", help="also show a desktop notification")
+
+    ww = sub.add_parser("wakewait", help="wake the PC and wait until it is online")
+    ww.add_argument("--timeout", type=float, default=150, help="seconds to wait (default 150)")
+    ww.add_argument("--notify", action="store_true", help="also show a desktop notification")
+
+    for name, helptext in (("shutdown", "shut the PC down (asks to confirm)"),
+                           ("reboot", "restart the PC (asks to confirm)")):
+        pw = sub.add_parser(name, help=helptext)
+        pw.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+        pw.add_argument("--notify", action="store_true", help="also show a desktop notification")
+
+    sn = sub.add_parser("send", help="send any text to the bot and print the first reply")
+    sn.add_argument("text", nargs="+")
+    sn.add_argument("--notify", action="store_true", help="also show a desktop notification")
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    try:
+        code = asyncio.run(run(args))
+    except KeyboardInterrupt:
+        code = 130
+    except (errors.RPCError, ConnectionError, OSError) as e:
+        die(f"Telegram error: {e}", 2)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

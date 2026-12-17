@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+install_pcbot=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-pcbot) install_pcbot=0 ;;
+    -h|--help)
+      printf 'Usage: ./install.sh [--no-pcbot]\n  --no-pcbot  do not install the pcbot Remote PC backend\n'
+      exit 0
+      ;;
+    *) printf 'Unknown option: %s\n' "$arg" >&2; exit 2 ;;
+  esac
+done
+
 source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/hsr-launcher"
 
@@ -30,4 +42,18 @@ if pgrep -u "$USER" -f 'hsr_launcher\.py --daemon' >/dev/null 2>&1; then
   printf 'Updated and restarted HSR Launcher daemon in %s\n' "$config_dir"
 else
   printf 'Installed HSR Launcher into %s\n' "$config_dir"
+fi
+
+if [ "$install_pcbot" = 1 ]; then
+  bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  if command -v uv >/dev/null 2>&1; then
+    install -d -- "$bin_dir"
+    install -m 755 -- "$source_dir/pcbot/pcbot" "$bin_dir/pcbot"
+    printf 'Installed pcbot (Remote PC backend) into %s\n' "$bin_dir"
+    if [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/pcbot/session.session" ]; then
+      printf 'Next: run  pcbot login  once (needs api_id/api_hash from https://my.telegram.org)\n'
+    fi
+  else
+    printf 'Skipped pcbot: "uv" is not installed (https://docs.astral.sh/uv/). Re-run ./install.sh afterwards.\n' >&2
+  fi
 fi
