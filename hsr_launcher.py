@@ -1115,7 +1115,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
             if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
                 self._activate_power_index(self._power_idx)
                 return True
-            if Gdk.KEY_1 <= keyval <= Gdk.KEY_5:
+            if Gdk.KEY_1 <= keyval <= Gdk.KEY_9:
                 self._set_power_index(keyval - Gdk.KEY_1)
                 return True
 
@@ -1293,7 +1293,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         n = len(self._power_actions)
         if not n:
             return True
-        self._set_power_index((self._power_idx - 1 if reverse else self._power_idx + 1) % n)
+        self._set_power_index(self._step_enabled(self._power_idx, -1 if reverse else 1))
         return True
 
     def _navigate_power(self, direction: str) -> bool:
@@ -1301,9 +1301,9 @@ class HSRLauncher(Gtk.ApplicationWindow):
         if not n:
             return True
         if direction in ("right", "down"):
-            self._set_power_index((self._power_idx + 1) % n)
+            self._set_power_index(self._step_enabled(self._power_idx, 1))
         elif direction in ("left", "up"):
-            self._set_power_index((self._power_idx - 1) % n)
+            self._set_power_index(self._step_enabled(self._power_idx, -1))
         return True
 
     def _navigate_settings(self, direction: str) -> bool:
@@ -1696,6 +1696,9 @@ class HSRLauncher(Gtk.ApplicationWindow):
     def _pc_set_online(self, online: bool | None):
         if online != self._pc_online:
             self._pc_online = online
+            if (self._wheel_kind == "pc" and self._power_actions
+                    and not self._wheel_sector_enabled(self._power_idx)):
+                self._set_power_index(self._step_enabled(self._power_idx, -1))
             if self._power_wheel is not None:
                 self._power_wheel.queue_draw()
 
@@ -2626,11 +2629,46 @@ class HSRLauncher(Gtk.ApplicationWindow):
     def _wheel_btn(self):
         return self._pc_btn if self._wheel_kind == "pc" else self._power_btn
 
+    def _pc_connect_command(self) -> str:
+        """The [pc] connect command with {host} filled in, or "" when not configured."""
+        cmd = self._cfg.get("pc", "connect", fallback="").strip()
+        host = self._cfg.get("pc", "host", fallback="").strip()
+        return cmd.replace("{host}", host) if cmd else ""
+
     def _set_wheel_kind(self, kind: str):
         self._wheel_kind = kind
-        self._power_actions = self._wheel_defs[kind]
-        self._wheel_icon_surfaces = self._wheel_icon_sets[kind]
-        self._power_hover_t = [1.0 if i == 0 else 0.0 for i in range(len(self._power_actions))]
+        actions = list(self._wheel_defs[kind])
+        icons = list(self._wheel_icon_sets[kind])
+        if kind == "pc" and not self._pc_connect_command():
+            keep = [i for i, a in enumerate(actions) if a[3] != "pc:connect"]
+            actions = [actions[i] for i in keep]
+            icons = [icons[i] for i in keep]
+        self._power_actions = actions
+        self._wheel_icon_surfaces = icons
+        self._power_idx = 0
+        self._power_hover_t = [1.0 if i == 0 else 0.0 for i in range(len(actions))]
+
+    def _pc_connect_available(self) -> bool:
+        """Connect is selectable while the PC is online (or when there is no status to go by)."""
+        if self._pc_online is True:
+            return True
+        return self._pc_online is None and not self._cfg.get("pc", "host", fallback="").strip()
+
+    def _wheel_sector_enabled(self, i: int) -> bool:
+        if not (0 <= i < len(self._power_actions)):
+            return False
+        if self._power_actions[i][3] == "pc:connect":
+            return self._pc_connect_available()
+        return True
+
+    def _step_enabled(self, start: int, delta: int) -> int:
+        """Next selectable sector from `start` in the given direction (wraps; start if none)."""
+        n = len(self._power_actions)
+        for k in range(1, n + 1):
+            cand = (start + delta * k) % n
+            if self._wheel_sector_enabled(cand):
+                return cand
+        return start
 
     def _toggle_wheel(self, kind: str):
         mode = self._power_anim_mode
@@ -2645,6 +2683,11 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._open_power_popup()
 
     def _run_wheel_cmd(self, cmd: str):
+        if cmd == "pc:connect":
+            command = self._pc_connect_command()
+            if command:
+                self._sidebar_action(None, command)
+            return
         if cmd.startswith("pc:"):
             self._close_power_popup(restore_focus=False)
             if self._page == "apps" and hasattr(self, "_entry"):
@@ -2677,7 +2720,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
     def _set_power_index(self, idx: int):
         """Switch active power sector and trigger smooth wedge/text transitions."""
         n = len(self._power_actions)
-        if not (0 <= idx < n) or idx == self._power_idx:
+        if not (0 <= idx < n) or idx == self._power_idx or not self._wheel_sector_enabled(idx):
             return
         self._pc_disarm()
         self._power_prev_idx = self._power_idx
@@ -2866,7 +2909,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
     def _activate_power_index(self, idx: int):
         if self._power_anim_mode in ("closing", "confirming"):
             return
-        if 0 <= idx < len(self._power_actions):
+        if 0 <= idx < len(self._power_actions) and self._wheel_sector_enabled(idx):
             self._set_power_index(idx)
             _icon_file, _title, _sub, cmd = self._power_actions[idx]
             if cmd == "pc:status" and self._cfg.get("pc", "host", fallback="").strip():
@@ -2939,6 +2982,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
                 ("pc-wake.svg",   "Wake",         "Send the magic packet",       "pc:wake"),
                 ("pc-wait.svg",   "Wake & Wait",  "Wake and wait until online",  "pc:wakewait"),
                 ("pc-status.svg", "Check Status", "Is the PC online?",           "pc:status"),
+                ("pc-connect.svg", "Connect",     "Open a remote session",       "pc:connect"),
                 ("reboot.svg",    "Reboot",       "Restart the PC",              "pc:reboot"),
                 ("power.svg",     "Shut Down",    "Power off the PC",            "pc:shutdown"),
             ],
@@ -3167,6 +3211,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
 
             # Crisp white sector icons (staggered radial pop-in & smooth hover lift)
             hover_list = self._power_hover_t if len(self._power_hover_t) == n_sec else [0.0] * n_sec
+            sector_ok = [self._wheel_sector_enabled(k) for k in range(n_sec)]
             for i in range(n_sec):
                 surf = icon_surfaces[i] if i < len(icon_surfaces) else None
                 if surf is None:
@@ -3185,10 +3230,12 @@ class HSRLauncher(Gtk.ApplicationWindow):
                     ia = _ease_out_cubic(_clamp01((p - 0.10 - delay) / 0.34))
 
                 alpha = ia * global_alpha
+                if not sector_ok[i]:
+                    alpha *= 0.26           # unavailable (e.g. Connect while the PC is off)
                 if alpha <= 0.01:
                     continue
 
-                ht = hover_list[i]
+                ht = hover_list[i] if sector_ok[i] else 0.0
                 mid = start_base + i * step + ring_rot
                 r_cur = (r_inner + 10.0 + (r_icon - r_inner - 10.0) * ie) * ring_scale + 4.5 * ht
                 icx = cx + r_cur * math.cos(mid)
