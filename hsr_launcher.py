@@ -209,12 +209,13 @@ import cairo
 
 # ─── Paths & Constants ────────────────────────────────────────────────────────
 
-CONFIG_DIR        = os.path.expanduser("~/.config/hsr-launcher")
-SIDEBAR_ICON_DIR  = os.path.join(CONFIG_DIR, "assets", "sidebar")
-ICON_CACHE_DIR    = os.path.expanduser("~/.cache/hsr-launcher/icons")
-CSS_PATH          = os.path.join(CONFIG_DIR, "style.css")
-SETTINGS_PATH     = os.path.join(CONFIG_DIR, "settings.ini")
-DEFAULT_WALLPAPER = os.path.join(CONFIG_DIR, "assets", "Wallpaper_Nameless_Journey.webp")
+CONFIG_DIR           = os.path.expanduser("~/.config/hsr-launcher")
+SIDEBAR_ICON_DIR     = os.path.join(CONFIG_DIR, "assets", "sidebar")
+ICON_CACHE_DIR       = os.path.expanduser("~/.cache/hsr-launcher/icons")
+WALLPAPER_IMPORT_DIR = os.path.expanduser("~/.local/share/hsr-launcher/wallpapers")
+CSS_PATH             = os.path.join(CONFIG_DIR, "style.css")
+SETTINGS_PATH        = os.path.join(CONFIG_DIR, "settings.ini")
+DEFAULT_WALLPAPER    = os.path.join(CONFIG_DIR, "assets", "Wallpaper_Nameless_Journey.webp")
 GRID_COLS         = 4
 PANEL_WIDTH       = 490   # px — fixed width, full screen height
 CLIPBOARD_WIDTH   = 780   # px — expanded split view for native clipboard manager
@@ -229,11 +230,12 @@ MAX_PINNED        = 4
 def load_settings() -> configparser.ConfigParser:
     cfg = configparser.ConfigParser(interpolation=None)
     cfg["launcher"] = {
-        "side":       "right",   # left | right
-        "bg_path":    DEFAULT_WALLPAPER if os.path.isfile(DEFAULT_WALLPAPER) else "",
-        "bg_opacity": "1.00",    # wallpaper visibility / panel opacity
-        "font_size":  str(DEFAULT_FONT_SIZE),
-        "pinned":     "[]",
+        "side":              "right",   # left | right
+        "bg_path":           DEFAULT_WALLPAPER if os.path.isfile(DEFAULT_WALLPAPER) else "",
+        "bg_opacity":        "1.00",    # wallpaper visibility / panel opacity
+        "font_size":         str(DEFAULT_FONT_SIZE),
+        "pinned":            "[]",
+        "hidden_wallpapers": "[]",
     }
     cfg.read(SETTINGS_PATH)
     return cfg
@@ -392,6 +394,54 @@ def clean_child_env() -> dict[str, str]:
     return env
 
 
+# Remote PC page: each action runs "<backend> <args>". The backend defaults to `pcbot`
+# (see pcbot/ in this repo, installed by install.sh) and can be changed with
+# [pc] command = ...  in settings.ini.
+# Contract: exit 0 = success/online, 1 = negative result/offline, other = failure;
+# stdout/stderr text is shown to the user. "shutdown --yes" must also answer the
+# bot's own confirmation (pcbot sends /shutdown, then "yes" within the bot's 5 s window).
+PC_ACTIONS = {
+    "wake":     ("Waking the PC…",                             ["wake"]),
+    "wakewait": ("Waking the PC and waiting until it is online…", ["wakewait"]),
+    "status":   ("Checking status…",                           ["status"]),
+    "reboot":   ("Rebooting the PC…",                          ["reboot", "--yes"]),
+    "shutdown": ("Shutting the PC down…",                      ["shutdown", "--yes"]),
+}
+# Wheel picks that must be selected twice (the second pick within 5 s confirms).
+PC_CONFIRM_CMDS = ("pc:reboot", "pc:shutdown")
+
+
+PC_SETUP_HINT_SHORT = "pcbot is not installed. Run ./install.sh in the hsr-launcher repo, then pcbot login."
+# Centre medallion of the PC wheel: (fill, ring) while the PC is online / offline.
+PC_ONLINE_COLORS  = ((0.10, 0.46, 0.24), (0.47, 0.92, 0.63))
+PC_OFFLINE_COLORS = ((0.56, 0.12, 0.10), (0.97, 0.53, 0.46))
+PC_PROBE_INTERVAL_S = 3
+
+PC_LABELS = {"wake": "Wake", "wakewait": "Wake & Wait", "status": "Check Status",
+             "reboot": "Reboot", "shutdown": "Shut Down"}
+PC_OK_TEXT = {
+    "wake":     "Magic packet sent.",
+    "wakewait": "PC is ONLINE.",
+    "status":   "PC is ONLINE.",
+    "reboot":   "PC is back ONLINE.",
+    "shutdown": "Shutdown sent.",
+}
+
+
+def resolve_pc_backend(cfg: configparser.ConfigParser) -> list[str] | None:
+    raw = cfg.get("pc", "command", fallback="pcbot").strip() or "pcbot"
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    exe = shutil.which(parts[0]) or shutil.which(
+        parts[0], path=os.path.expanduser("~/.local/bin")
+    )
+    return [exe] + parts[1:] if exe else None
+
+
 def _parse_exec_args(exec_raw: str, name: str = "", desktop_path: str = "") -> list[str]:
     """Split XDG Desktop Entry Exec string and expand/drop field codes cleanly."""
     sentinel = "\x00PCT\x00"
@@ -495,26 +545,95 @@ def parse_desktop_files() -> list[dict]:
     return apps
 
 
-def find_local_wallpapers() -> list[str]:
-    dirs = [
+def _is_under_dir(path: str, directory: str) -> bool:
+    if not path or not directory:
+        return False
+    try:
+        real_p = os.path.realpath(path)
+        real_d = os.path.realpath(directory)
+        return os.path.commonpath([real_p, real_d]) == real_d
+    except ValueError:
+        return False
+
+
+def _is_builtin_wallpaper(path: str) -> bool:
+    return _is_under_dir(path, os.path.join(CONFIG_DIR, "assets"))
+
+
+def _is_imported_wallpaper(path: str) -> bool:
+    return _is_under_dir(path, WALLPAPER_IMPORT_DIR)
+
+
+def _wallpaper_scan_dirs() -> list[str]:
+    return [
         os.path.join(CONFIG_DIR, "assets"),
+        WALLPAPER_IMPORT_DIR,
         os.path.expanduser("~/.config/noctalia/wallpapers"),
         os.path.expanduser("~/Pictures/Wallpaper"),
         os.path.expanduser("~/Pictures/Wallpapers"),
     ]
+
+
+def _import_wallpaper_file(src_path: str) -> str:
+    """Copy an external wallpaper into WALLPAPER_IMPORT_DIR so it persists and can be managed."""
+    if not src_path or not os.path.isfile(src_path):
+        return src_path
+    for d in _wallpaper_scan_dirs():
+        if _is_under_dir(src_path, d):
+            return src_path
+
+    os.makedirs(WALLPAPER_IMPORT_DIR, exist_ok=True)
+    with open(src_path, "rb") as f:
+        src_sha = hashlib.sha256(f.read()).hexdigest()
+
+    for entry in sorted(os.listdir(WALLPAPER_IMPORT_DIR)):
+        cand = os.path.join(WALLPAPER_IMPORT_DIR, entry)
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest() == src_sha:
+                        return cand
+            except OSError:
+                pass
+
+    base = os.path.basename(src_path)
+    dest = os.path.join(WALLPAPER_IMPORT_DIR, base)
+    if os.path.exists(dest):
+        stem, ext = os.path.splitext(base)
+        dest = os.path.join(WALLPAPER_IMPORT_DIR, f"{stem}-{src_sha[:8]}{ext}")
+    shutil.copy2(src_path, dest)
+    return dest
+
+
+def find_local_wallpapers(hidden: set[str] | None = None) -> list[str]:
+    dirs = _wallpaper_scan_dirs()
     exts = {".png", ".jpg", ".jpeg", ".webp"}
     skip = {"notification.webp", "phoneicon.webp", "avatar.png"}
+    hidden_abs = {os.path.abspath(p) for p in (hidden or set())}
+    seen_real = set()
     found = []
     for d in dirs:
         if not os.path.isdir(d):
             continue
-        for entry in sorted(os.listdir(d)):
+        entries = os.listdir(d)
+        if _is_under_dir(d, WALLPAPER_IMPORT_DIR):
+            entries.sort(key=lambda e: os.path.getmtime(os.path.join(d, e)), reverse=True)
+        else:
+            entries.sort()
+        for entry in entries:
             if entry.lower() in skip:
                 continue
             p = os.path.join(d, entry)
-            if os.path.isfile(p) and os.path.splitext(entry)[1].lower() in exts:
-                found.append(p)
-    return found[:12]
+            if not (os.path.isfile(p) and os.path.splitext(entry)[1].lower() in exts):
+                continue
+            if os.path.abspath(p) in hidden_abs:
+                continue
+            real_p = os.path.realpath(p)
+            if real_p in seen_real:
+                continue
+            seen_real.add(real_p)
+            found.append(p)
+    return found[:16]
 
 
 # ─── Layout & Window ──────────────────────────────────────────────────────────
@@ -545,6 +664,175 @@ class _FixedWidthLayout(Gtk.LayoutManager):
             if child.should_layout():
                 child.allocate(width, height, baseline, None)
             child = child.get_next_sibling()
+
+
+class HSRToast(Gtk.Box):
+    """HSR-styled status card shown inside the launcher panel (an overlay child).
+
+    One card at a time: a new message replaces the current one, so a "working" card turns
+    into its result instead of stacking. It never leaves the launcher panel.
+    """
+
+    ICONS = {
+        "success": "toast-ok.svg",
+        "error":   "toast-err.svg",
+        "offline": "power.svg",
+        "info":    "pc.svg",
+    }
+    DEFAULT_TIMEOUT = {"success": 4.5, "info": 4.5, "offline": 5.0, "error": 8.0}
+    WORKING_LIMIT_S = 300   # safety net: a "working" card never stays forever
+
+    def __init__(self):
+        super().__init__(
+            orientation=Gtk.Orientation.VERTICAL, spacing=0,
+            halign=Gtk.Align.FILL, valign=Gtk.Align.END,
+        )
+        self.add_css_class("hsr-toast")
+        self.set_visible(False)
+
+        self._kind = "info"
+        self._closing = False
+        self._seq = 0
+        self._limit_timer = 0
+        self._tick_timer = 0
+        self._deadline = 0.0
+        self._duration = 1.0
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        row.add_css_class("hsr-toast-row")
+
+        lead = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        lead.set_size_request(30, 30)
+        self._spinner = Gtk.Spinner(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self._icon = Gtk.Image(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self._icon.set_pixel_size(28)
+        lead.append(self._spinner)
+        lead.append(self._icon)
+        row.append(lead)
+
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3,
+                        hexpand=True, valign=Gtk.Align.CENTER)
+        self._title = Gtk.Label(xalign=0)
+        self._title.add_css_class("hsr-toast-title")
+        self._title.set_ellipsize(Pango.EllipsizeMode.END)
+        self._text = Gtk.Label(xalign=0, wrap=True)
+        self._text.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._text.set_max_width_chars(30)
+        self._text.add_css_class("hsr-toast-text")
+        texts.append(self._title)
+        texts.append(self._text)
+        row.append(texts)
+
+        self._bar = Gtk.ProgressBar()
+        self._bar.add_css_class("hsr-toast-bar")
+
+        self.append(row)
+        self.append(self._bar)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: self.dismiss())
+        self.add_controller(click)
+
+    def _cancel_timers(self):
+        for attr in ("_limit_timer", "_tick_timer"):
+            src = getattr(self, attr)
+            if src:
+                GLib.source_remove(src)
+                setattr(self, attr, 0)
+
+    def _set_anim(self, state: str):
+        for cls in ("anim-hidden", "anim-open", "anim-closing"):
+            self.remove_css_class(cls)
+        if state:
+            self.add_css_class(f"anim-{state}")
+
+    def show(self, title: str, text: str, kind: str = "info", timeout: float | None = None):
+        self._seq += 1
+        seq = self._seq
+        self._closing = False
+        self._cancel_timers()
+
+        kind = kind if kind in ("working", "success", "error", "offline", "info") else "info"
+        self.remove_css_class(f"kind-{self._kind}")
+        self._kind = kind
+        self.add_css_class(f"kind-{kind}")
+        self._title.set_label(title)
+        self._text.set_label(text)
+
+        working = kind == "working"
+        self._spinner.set_visible(working)
+        self._spinner.set_spinning(working)
+        self._icon.set_visible(not working)
+        if not working:
+            self._icon.set_from_file(os.path.join(SIDEBAR_ICON_DIR, self.ICONS[kind]))
+
+        if working:
+            self._bar.set_fraction(0.0)
+            self._tick_timer = GLib.timeout_add(110, self._pulse)
+            self._limit_timer = GLib.timeout_add_seconds(self.WORKING_LIMIT_S, self._on_limit)
+        else:
+            self._duration = max(0.5, timeout if timeout is not None
+                                 else self.DEFAULT_TIMEOUT.get(kind, 4.5))
+            self._deadline = time.monotonic() + self._duration
+            self._bar.set_fraction(1.0)
+            self._tick_timer = GLib.timeout_add(40, self._countdown)
+
+        if not self.get_visible():
+            self._set_anim("hidden")
+            self.set_visible(True)
+
+            def start() -> bool:
+                if seq == self._seq and not self._closing:
+                    self._set_anim("open")
+                return False
+
+            GLib.timeout_add(16, start)
+        else:
+            self._set_anim("open")
+
+    def _pulse(self) -> bool:
+        self._bar.pulse()
+        return True
+
+    def _countdown(self) -> bool:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0.0:
+            self._tick_timer = 0
+            self.dismiss()
+            return False
+        self._bar.set_fraction(remaining / self._duration)
+        return True
+
+    def _on_limit(self) -> bool:
+        self._limit_timer = 0
+        self.dismiss()
+        return False
+
+    def dismiss(self):
+        if self._closing or not self.get_visible():
+            return
+        self._closing = True
+        self._seq += 1
+        seq = self._seq
+        self._cancel_timers()
+        self._set_anim("closing")
+
+        def finish() -> bool:
+            if self._closing and seq == self._seq:
+                self.set_visible(False)
+                self._closing = False
+            return False
+
+        GLib.timeout_add(190, finish)
+
+    def reset(self):
+        """Hide immediately (used when the launcher panel itself closes)."""
+        self._seq += 1
+        self._closing = False
+        self._cancel_timers()
+        self._spinner.set_spinning(False)
+        self._set_anim("")
+        self.set_visible(False)
 
 
 class HSRLauncher(Gtk.ApplicationWindow):
@@ -582,6 +870,21 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._nav_col           = 0
         self._tile_popover      = None
         self._sidebar_btns      = []
+        self._pc_btn            = None
+        self._toast             = None
+        self._toast_pending     = None
+        self._pc_working        = None
+        self._pc_busy           = False
+        self._pc_timeout_id     = 0
+        self._pc_shutdown_armed = False
+        self._pc_arm_timer      = 0
+        self._pc_online         = None     # True / False / None (unknown or not configured)
+        self._pc_probing        = False
+        self._pc_probe_timer    = 0
+        self._wheel_kind        = "power"
+        self._wheel_defs        = {}
+        self._wheel_icon_sets   = {}
+        self._wheel_icon_surfaces = []
         self._clip_btn          = None
         self._clip_watch_proc   = None
         self._clip_monitor      = None
@@ -1049,6 +1352,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
             self._grid_scroll.get_vadjustment().set_value(0.0)
         self._refresh_status()
         self.present()
+        GLib.idle_add(lambda: (self._restore_toast(), False)[1])
 
     def _quit(self, *_):
         if self._closing or not self.get_visible():
@@ -1057,6 +1361,8 @@ class HSRLauncher(Gtk.ApplicationWindow):
             self._tile_popover.popdown()
         self._close_power_popup(restore_focus=False)
         self._closing = True
+        if self._toast is not None:
+            self._toast.reset()
         side = self._cfg.get("launcher", "side", fallback="right")
         self._overlay.remove_css_class("anim-open")
         self._overlay.add_css_class(f"anim-closing-{side}")
@@ -1144,6 +1450,9 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._root_box.append(self._main_box)
         self._root_box.append(self._sidebar_box)
         self._overlay.add_overlay(self._root_box)
+
+        self._toast = HSRToast()
+        self._overlay.add_overlay(self._toast)
 
         self._power_backdrop = self._build_power_popup()
         self._overlay.add_overlay(self._power_backdrop)
@@ -1337,6 +1646,194 @@ class HSRLauncher(Gtk.ApplicationWindow):
             self._populate_apps_page()
             if hasattr(self, "_entry"):
                 self._entry.grab_focus()
+
+    # ── Remote PC (radial wheel actions run the backend command) ─────────
+
+    def _toast_visible_ok(self) -> bool:
+        return self.get_visible() and not self._closing
+
+    def _position_toast(self):
+        """Keep the card inside the main area, clear of the sidebar."""
+        side = self._cfg.get("launcher", "side", fallback="right")
+        sidebar_w = max(58, self._sidebar_box.measure(Gtk.Orientation.HORIZONTAL, -1)[1])
+        gap = 14
+        self._toast.set_margin_start(sidebar_w + gap if side == "left" else gap)
+        self._toast.set_margin_end(gap if side == "left" else sidebar_w + gap)
+        self._toast.set_margin_bottom(18)
+
+    def _show_toast(self, title: str, text: str, kind: str = "info",
+                    timeout: float | None = None):
+        """Show a status card inside the panel. If the panel is closed, a finished result
+        is kept and shown the next time the launcher opens."""
+        if self._toast is None:
+            return
+        if not self._toast_visible_ok():
+            self._toast_pending = None if kind == "working" else (title, text, kind, timeout)
+            return
+        self._toast_pending = None
+        self._position_toast()
+        self._toast.show(title, text, kind, timeout)
+
+    def _restore_toast(self):
+        """On open: show a still-running command, or a result that finished while closed."""
+        if self._toast is None:
+            return
+        if self._pc_busy and self._pc_working:
+            self._position_toast()
+            self._toast.show(*self._pc_working, "working")
+        elif self._toast_pending is not None:
+            title, text, kind, timeout = self._toast_pending
+            self._toast_pending = None
+            self._position_toast()
+            self._toast.show(title, text, kind, timeout)
+
+    def _pc_toast(self, action: str | None, text: str, kind: str):
+        title = "Remote PC" + (f" / {PC_LABELS[action]}" if action in PC_LABELS else "")
+        if kind == "working":
+            self._pc_working = (title, text)
+        self._show_toast(title, text, kind)
+
+    def _pc_set_online(self, online: bool | None):
+        if online != self._pc_online:
+            self._pc_online = online
+            if self._power_wheel is not None:
+                self._power_wheel.queue_draw()
+
+    def _pc_probe(self):
+        """Direct TCP check of the PC (no Telegram message): drives the medallion colour."""
+        host = self._cfg.get("pc", "host", fallback="").strip()
+        if not host:
+            self._pc_set_online(None)
+            return
+        try:
+            port = int(self._cfg.get("pc", "port", fallback="445"))
+        except ValueError:
+            self._pc_set_online(None)
+            return
+        if self._pc_probing:
+            return
+        self._pc_probing = True
+        client = Gio.SocketClient.new()
+        client.set_timeout(2)
+
+        def done(source, result):
+            self._pc_probing = False
+            try:
+                conn = source.connect_to_host_finish(result)
+            except GLib.Error:
+                self._pc_set_online(False)
+                return
+            try:
+                conn.close(None)
+            except GLib.Error:
+                pass
+            self._pc_set_online(True)
+
+        client.connect_to_host_async(f"{host}:{port}", port, None, done)
+
+    def _pc_probe_tick(self) -> bool:
+        if self._wheel_kind != "pc" or self._power_anim_mode not in ("opening", "open"):
+            self._pc_probe_timer = 0
+            return False
+        self._pc_probe()
+        return True
+
+    def _pc_start_probing(self):
+        self._pc_probe()
+        if not self._pc_probe_timer:
+            self._pc_probe_timer = GLib.timeout_add_seconds(PC_PROBE_INTERVAL_S, self._pc_probe_tick)
+
+    def _pc_disarm(self):
+        if self._pc_arm_timer:
+            GLib.source_remove(self._pc_arm_timer)
+            self._pc_arm_timer = 0
+        if self._pc_shutdown_armed:
+            self._pc_shutdown_armed = False
+            if self._power_wheel is not None:
+                self._power_wheel.queue_draw()
+
+    def _pc_arm_shutdown(self):
+        """First pick of Shut Down only arms it; picking it again within 5 s runs it."""
+        self._pc_shutdown_armed = True
+
+        def expire() -> bool:
+            self._pc_arm_timer = 0
+            self._pc_disarm()
+            return False
+
+        self._pc_arm_timer = GLib.timeout_add_seconds(5, expire)
+        if self._power_wheel is not None:
+            self._power_wheel.queue_draw()
+
+    def _pc_run(self, action: str):
+        backend = resolve_pc_backend(self._cfg)
+        if backend is None:
+            self._pc_toast(None, PC_SETUP_HINT_SHORT, "error")
+            return
+        if self._pc_busy:
+            self._pc_toast(None, "Another PC command is still running.", "info")
+            return
+        title, extra = PC_ACTIONS[action]
+        try:
+            launcher = Gio.SubprocessLauncher.new(
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE
+            )
+            launcher.set_environ([f"{k}={v}" for k, v in clean_child_env().items()])
+            proc = launcher.spawnv(backend + extra)
+        except GLib.Error as e:
+            self._pc_toast(action, f"Could not start the backend: {e.message}", "error")
+            return
+
+        self._pc_busy = True
+        self._pc_toast(action, title, "working")
+
+        limit = {"wakewait": 200, "shutdown": 190, "reboot": 400}.get(action, 45)
+
+        def on_timeout() -> bool:
+            self._pc_timeout_id = 0
+            proc.force_exit()
+            return False
+
+        self._pc_timeout_id = GLib.timeout_add_seconds(limit, on_timeout)
+        proc.communicate_utf8_async(None, None, self._on_pc_done, action)
+
+    def _on_pc_done(self, proc, result, action: str):
+        if self._pc_timeout_id:
+            GLib.source_remove(self._pc_timeout_id)
+            self._pc_timeout_id = 0
+        try:
+            _ok, out, _err = proc.communicate_utf8_finish(result)
+        except GLib.Error as e:
+            out = e.message
+        code = proc.get_exit_status() if proc.get_if_exited() else -1
+
+        def clean(line: str) -> str:
+            return re.sub(r"^[^\w]+", "", line.strip())   # drop the bot's leading emoji
+
+        lines = [clean(ln) for ln in (out or "").splitlines() if clean(ln)]
+        last = lines[-1] if lines else ""
+
+        if code == -1:
+            kind, text = "error", "Stopped: the backend took too long."
+        elif code == 0:
+            kind = "offline" if action == "shutdown" else "success"
+            text = last or PC_OK_TEXT.get(action, "Done.")
+        elif code == 1 and action == "status":
+            kind, text = "offline", last or "PC is OFFLINE."
+        else:
+            kind = "error"
+            text = "\n".join(lines[-3:]) or f"Failed (exit code {code})."
+
+        if self._cfg.get("pc", "host", fallback="").strip():
+            if action == "status" and code in (0, 1):
+                self._pc_set_online(code == 0)
+            elif code == 0 and action in ("wakewait", "reboot"):
+                self._pc_set_online(True)
+            elif code == 0 and action == "shutdown":
+                self._pc_set_online(False)
+        self._pc_busy = False
+        self._pc_working = None
+        self._pc_toast(action, text, kind)
 
     # ── Header (HSR status bar + profile + uptime box) ───────────────────
 
@@ -2045,39 +2542,31 @@ class HSRLauncher(Gtk.ApplicationWindow):
         clear_btn = Gtk.Button(label="Clear")
         clear_btn.add_css_class("hsr-settings-btn")
         clear_btn.connect("clicked", self._on_clear_bg)
+        self._remove_bg_btn = Gtk.Button(label="Remove")
+        self._remove_bg_btn.add_css_class("hsr-settings-btn")
+        self._remove_bg_btn.add_css_class("danger")
+        self._remove_bg_btn.set_tooltip_text("Remove current imported wallpaper from launcher")
+        self._remove_bg_btn.connect(
+            "clicked",
+            lambda *_: self._remove_wallpaper(self._cfg.get("launcher", "bg_path", fallback="")),
+        )
         bg_btn_row.append(pick_btn)
         bg_btn_row.append(clear_btn)
+        bg_btn_row.append(self._remove_bg_btn)
         box.append(bg_btn_row)
 
-        wallpapers = find_local_wallpapers()
         self._wall_thumb_btns = []
-        if wallpapers:
-            thumb_flow = Gtk.FlowBox(
-                max_children_per_line=4,
-                min_children_per_line=4,
-                homogeneous=True,
-                selection_mode=Gtk.SelectionMode.NONE,
-                column_spacing=6,
-                row_spacing=6,
-            )
-            for wp in wallpapers:
-                tbtn = Gtk.Button()
-                tbtn.add_css_class("hsr-wall-thumb")
-                if wp == current_bg:
-                    tbtn.add_css_class("selected")
-                tbtn.set_tooltip_text(os.path.basename(wp))
-                pic = Gtk.Picture()
-                tex = self._load_texture(wp)
-                if tex is not None:
-                    pic.set_paintable(tex)
-                pic.set_content_fit(Gtk.ContentFit.COVER)
-                pic.set_can_shrink(True)
-                pic.set_size_request(62, 40)
-                tbtn.set_child(pic)
-                tbtn.connect("clicked", self._on_select_wallpaper, wp)
-                self._wall_thumb_btns.append((tbtn, wp))
-                thumb_flow.append(tbtn)
-            box.append(thumb_flow)
+        self._wall_thumb_flow = Gtk.FlowBox(
+            max_children_per_line=4,
+            min_children_per_line=4,
+            homogeneous=True,
+            selection_mode=Gtk.SelectionMode.NONE,
+            column_spacing=6,
+            row_spacing=6,
+        )
+        box.append(self._wall_thumb_flow)
+        self._rebuild_wall_thumbs()
+        self._sync_wall_controls(current_bg)
 
         # ── Background opacity ──
         box.append(self._settings_label("Wallpaper Brightness"))
@@ -2134,6 +2623,36 @@ class HSRLauncher(Gtk.ApplicationWindow):
 
     # ── Power menu popup (HSR Radial Wheel) ──────────────────────────────
 
+    def _wheel_btn(self):
+        return self._pc_btn if self._wheel_kind == "pc" else self._power_btn
+
+    def _set_wheel_kind(self, kind: str):
+        self._wheel_kind = kind
+        self._power_actions = self._wheel_defs[kind]
+        self._wheel_icon_surfaces = self._wheel_icon_sets[kind]
+        self._power_hover_t = [1.0 if i == 0 else 0.0 for i in range(len(self._power_actions))]
+
+    def _toggle_wheel(self, kind: str):
+        mode = self._power_anim_mode
+        if mode == "confirming":
+            return
+        if self._is_power_open() and self._wheel_kind == kind:
+            self._close_power_popup(restore_focus=True)
+            return
+        if mode != "closed" and (self._wheel_kind != kind or mode in ("opening", "open")):
+            self._close_power_popup(restore_focus=False)
+        self._set_wheel_kind(kind)
+        self._open_power_popup()
+
+    def _run_wheel_cmd(self, cmd: str):
+        if cmd.startswith("pc:"):
+            self._close_power_popup(restore_focus=False)
+            if self._page == "apps" and hasattr(self, "_entry"):
+                self._entry.grab_focus()
+            self._pc_run(cmd[3:])
+        else:
+            self._sidebar_action(None, cmd)
+
     def _is_power_open(self) -> bool:
         return (
             self._power_backdrop is not None
@@ -2160,6 +2679,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         n = len(self._power_actions)
         if not (0 <= idx < n) or idx == self._power_idx:
             return
+        self._pc_disarm()
         self._power_prev_idx = self._power_idx
         self._power_idx = idx
         self._power_text_t = 0.0
@@ -2206,7 +2726,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
                 self._power_tick_id = 0
                 self._power_last_frame_us = 0
                 if cmd:
-                    self._sidebar_action(None, cmd)
+                    self._run_wheel_cmd(cmd)
                 return GLib.SOURCE_REMOVE
             animating = True
 
@@ -2254,6 +2774,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
     def _open_power_popup(self):
         if self._power_backdrop is None:
             return
+        self._pc_disarm()
         self._power_anim_seq += 1
         seq = self._power_anim_seq
         self._power_return_focus = self.get_focus()
@@ -2286,13 +2807,21 @@ class HSRLauncher(Gtk.ApplicationWindow):
             return False
 
         GLib.timeout_add(16, start_backdrop)
-        self._power_btn.add_css_class("active")
+        self._wheel_btn().add_css_class("active")
+        if self._wheel_kind == "pc":
+            self._pc_start_probing()
         self._ensure_power_tick()
         if self._power_wheel is not None:
             self._power_wheel.queue_draw()
             self._power_wheel.grab_focus()
 
+    def _remove_wheel_btn_active(self):
+        for btn in (getattr(self, "_power_btn", None), self._pc_btn):
+            if btn is not None:
+                btn.remove_css_class("active")
+
     def _close_power_popup(self, restore_focus: bool = True):
+        self._pc_disarm()
         self._power_anim_seq += 1
         self._power_confirm_cmd = None
         self._power_confirm_t = 0.0
@@ -2306,8 +2835,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
                 self._power_backdrop.remove_css_class("is-open")
                 self._power_backdrop.remove_css_class("is-closing")
                 self._power_backdrop.set_visible(False)
-            if hasattr(self, "_power_btn"):
-                self._power_btn.remove_css_class("active")
+            self._remove_wheel_btn_active()
             self._power_return_focus = None
             return
 
@@ -2322,22 +2850,18 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._power_anim_mode = "closing"
         self._power_backdrop.remove_css_class("is-open")
         self._power_backdrop.add_css_class("is-closing")
-        if hasattr(self, "_power_btn"):
-            self._power_btn.remove_css_class("active")
+        self._remove_wheel_btn_active()
         if was_open:
             prev = self._power_return_focus
             if prev is not None and prev.get_mapped():
                 prev.grab_focus()
-            elif hasattr(self, "_power_btn"):
-                self._power_btn.grab_focus()
+            elif self._wheel_btn() is not None:
+                self._wheel_btn().grab_focus()
         self._power_return_focus = None
         self._ensure_power_tick()
 
     def _toggle_power_popup(self):
-        if self._is_power_open():
-            self._close_power_popup(restore_focus=True)
-        else:
-            self._open_power_popup()
+        self._toggle_wheel("power")
 
     def _activate_power_index(self, idx: int):
         if self._power_anim_mode in ("closing", "confirming"):
@@ -2345,6 +2869,16 @@ class HSRLauncher(Gtk.ApplicationWindow):
         if 0 <= idx < len(self._power_actions):
             self._set_power_index(idx)
             _icon_file, _title, _sub, cmd = self._power_actions[idx]
+            if cmd == "pc:status" and self._cfg.get("pc", "host", fallback="").strip():
+                # Silent refresh: re-check the PC, flash the wedge, keep the wheel open.
+                self._pc_probe()
+                self._power_select_flash = 1.0
+                self._ensure_power_tick()
+                return
+            if cmd in PC_CONFIRM_CMDS and not self._pc_shutdown_armed:
+                self._pc_arm_shutdown()
+                return
+            self._pc_disarm()
             self._power_anim_seq += 1
             self._power_anim_mode = "confirming"
             self._power_confirm_t = 0.0
@@ -2387,24 +2921,40 @@ class HSRLauncher(Gtk.ApplicationWindow):
         backdrop.add_css_class("hsr-power-backdrop")
         backdrop.set_visible(False)
 
-        self._power_actions = [
-            ("lock.svg",    "Lock Screen", "Lock current session",
-             "/home/mirrormira/.local/share/quickshell-lockscreen/lock.sh || loginctl lock-session"),
-            ("suspend.svg", "Suspend",     "Lock & enter sleep",
-             "/home/mirrormira/.local/share/quickshell-lockscreen/lock-and-suspend"),
-            ("logout.svg",  "Log Out",     "Exit Niri session",
-             "niri msg action quit --skip-confirmation"),
-            ("reboot.svg",  "Reboot",      "Restart system",
-             "systemctl reboot"),
-            ("power.svg",   "Shut Down",   "Power off system",
-             "systemctl poweroff"),
-        ]
+        self._wheel_defs = {
+            "power": [
+                ("lock.svg",    "Lock Screen", "Lock current session",
+                 "/home/mirrormira/.local/share/quickshell-lockscreen/lock.sh || loginctl lock-session"),
+                ("suspend.svg", "Suspend",     "Lock & enter sleep",
+                 "/home/mirrormira/.local/share/quickshell-lockscreen/lock-and-suspend"),
+                ("logout.svg",  "Log Out",     "Exit Niri session",
+                 "niri msg action quit --skip-confirmation"),
+                ("reboot.svg",  "Reboot",      "Restart system",
+                 "systemctl reboot"),
+                ("power.svg",   "Shut Down",   "Power off system",
+                 "systemctl poweroff"),
+            ],
+            # Remote PC: "pc:<action>" is run through the backend command (see PC_ACTIONS).
+            "pc": [
+                ("pc-wake.svg",   "Wake",         "Send the magic packet",       "pc:wake"),
+                ("pc-wait.svg",   "Wake & Wait",  "Wake and wait until online",  "pc:wakewait"),
+                ("pc-status.svg", "Check Status", "Is the PC online?",           "pc:status"),
+                ("reboot.svg",    "Reboot",       "Restart the PC",              "pc:reboot"),
+                ("power.svg",     "Shut Down",    "Power off the PC",            "pc:shutdown"),
+            ],
+        }
 
         icon_size = 40
-        icon_surfaces = [
-            self._load_white_svg_surface(os.path.join(SIDEBAR_ICON_DIR, fn), icon_size * 2)
-            for fn, *_ in self._power_actions
-        ]
+        self._wheel_icon_sets = {
+            kind: [
+                self._load_white_svg_surface(os.path.join(SIDEBAR_ICON_DIR, fn), icon_size * 2)
+                for fn, *_ in actions
+            ]
+            for kind, actions in self._wheel_defs.items()
+        }
+        self._wheel_kind = "power"
+        self._power_actions = self._wheel_defs["power"]
+        self._wheel_icon_surfaces = self._wheel_icon_sets["power"]
 
         wheel_size = 424
         r_outer = 166.0
@@ -2430,6 +2980,8 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._power_wheel = wheel
 
         def point_to_sector(x: float, y: float) -> tuple[float, int | None]:
+            n_sec = len(self._power_actions)
+            step = (2.0 * math.pi) / n_sec
             cx = wheel.get_width() / 2.0
             cy = wheel.get_height() / 2.0
             dx, dy = x - cx, y - cy
@@ -2440,9 +2992,11 @@ class HSRLauncher(Gtk.ApplicationWindow):
             return dist, None
 
         def draw_action_text(cr, cx: float, cy: float, idx: int, alpha: float, y_off: float, fscale: float):
-            if alpha <= 0.01 or not (0 <= idx < n_sec):
+            if alpha <= 0.01 or not (0 <= idx < len(self._power_actions)):
                 return
-            _, title, sub, _ = self._power_actions[idx]
+            _, title, sub, cmd = self._power_actions[idx]
+            if self._pc_shutdown_armed and cmd in PC_CONFIRM_CMDS:
+                sub = "Select again to confirm"
             cr.select_font_face("D-DIN", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
             cr.set_font_size(16.0 * fscale)
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * alpha)
@@ -2462,6 +3016,9 @@ class HSRLauncher(Gtk.ApplicationWindow):
             if mode == "closed":
                 return
 
+            n_sec = len(self._power_actions)
+            step = (2.0 * math.pi) / n_sec
+            icon_surfaces = self._wheel_icon_surfaces
             cx, cy = w / 2.0, h / 2.0
             accent_rgb = hex_to_rgb(self._accent)
             fscale = self._get_font_size() / DEFAULT_FONT_SIZE
@@ -2611,7 +3168,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
             # Crisp white sector icons (staggered radial pop-in & smooth hover lift)
             hover_list = self._power_hover_t if len(self._power_hover_t) == n_sec else [0.0] * n_sec
             for i in range(n_sec):
-                surf = icon_surfaces[i]
+                surf = icon_surfaces[i] if i < len(icon_surfaces) else None
                 if surf is None:
                     continue
                 if mode == "closing":
@@ -2686,11 +3243,21 @@ class HSRLauncher(Gtk.ApplicationWindow):
             my = cy - 22.0 * hub_scale
             if med_op > 0.01:
                 r_med = 15.0 * max(0.35, med_e)
-                cr.set_source_rgba(0.05, 0.05, 0.06, 0.96 * med_op)
+                state = self._pc_online if self._wheel_kind == "pc" else None
+                if state is None:
+                    cr.set_source_rgba(0.05, 0.05, 0.06, 0.96 * med_op)
+                    ring_rgb = accent_rgb
+                else:
+                    fill_rgb, ring_rgb = PC_ONLINE_COLORS if state else PC_OFFLINE_COLORS
+                    glow = cairo.RadialGradient(cx - 4.0, my - 5.0, 1.0, cx, my, r_med)
+                    glow.add_color_stop_rgba(0.0, min(1.0, fill_rgb[0] + 0.22), min(1.0, fill_rgb[1] + 0.22),
+                                             min(1.0, fill_rgb[2] + 0.22), 0.98 * med_op)
+                    glow.add_color_stop_rgba(1.0, *fill_rgb, 0.98 * med_op)
+                    cr.set_source(glow)
                 cr.arc(cx, my, r_med, 0, 2.0 * math.pi)
                 cr.fill()
                 cr.set_line_width(1.6)
-                cr.set_source_rgba(*accent_rgb, 0.92 * med_op)
+                cr.set_source_rgba(*ring_rgb, 0.92 * med_op)
                 cr.arc(cx, my, r_med, 0, 2.0 * math.pi)
                 cr.stroke()
 
@@ -2885,6 +3452,13 @@ class HSRLauncher(Gtk.ApplicationWindow):
         cam_btn.connect("clicked", self._sidebar_action, "niri msg action screenshot")
         capsule.append(cam_btn)
 
+        self._pc_btn = Gtk.Button(halign=Gtk.Align.CENTER)
+        self._pc_btn.set_child(self._sidebar_icon("pc.svg", 30))
+        self._pc_btn.add_css_class("hsr-sidebar-btn")
+        self._pc_btn.set_tooltip_text("Remote PC")
+        self._pc_btn.connect("clicked", lambda _: self._toggle_wheel("pc"))
+        capsule.append(self._pc_btn)
+
         self._gear_btn = Gtk.Button(halign=Gtk.Align.CENTER)
         self._gear_btn.set_child(self._sidebar_icon("gear.svg", 30))
         self._gear_btn.add_css_class("hsr-sidebar-btn")
@@ -2903,13 +3477,14 @@ class HSRLauncher(Gtk.ApplicationWindow):
         self._power_btn.add_css_class("hsr-sidebar-btn")
         self._power_btn.add_css_class("hsr-sidebar-power")
         self._power_btn.set_tooltip_text("Power Menu")
-        self._power_btn.connect("clicked", lambda _: self._toggle_power_popup())
+        self._power_btn.connect("clicked", lambda _: self._toggle_wheel("power"))
         capsule.append(self._power_btn)
 
         self._sidebar_btns = [
             notif_btn,
             self._clip_btn,
             cam_btn,
+            self._pc_btn,
             self._gear_btn,
             self._power_btn,
             close_btn,
@@ -3078,6 +3653,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
 
         close_btn = Gtk.Button(label="✕")
         close_btn.add_css_class("hsr-clip-action")
+        close_btn.add_css_class("hsr-clip-close")
         close_btn.set_tooltip_text("Back to Apps (Esc)")
         close_btn.connect("clicked", lambda *_: self._show_page("apps"))
 
@@ -3497,21 +4073,118 @@ class HSRLauncher(Gtk.ApplicationWindow):
         if file is not None:
             path = file.get_path()
             if path:
-                self._on_select_wallpaper(None, path)
+                self._unhide_wallpaper(path)
+                imported = _import_wallpaper_file(path)
+                self._unhide_wallpaper(imported)
+                self._on_select_wallpaper(None, imported)
+                self._rebuild_wall_thumbs()
 
-    def _sync_wall_thumb_selection(self, active_path: str):
+    def _get_hidden_wallpapers(self) -> list[str]:
+        raw = self._cfg.get("launcher", "hidden_wallpapers", fallback="[]")
+        try:
+            items = json.loads(raw)
+            if isinstance(items, list):
+                return [p for p in items if isinstance(p, str)]
+        except Exception:
+            pass
+        return []
+
+    def _save_hidden_wallpapers(self, paths: list[str]):
+        self._cfg["launcher"]["hidden_wallpapers"] = json.dumps(paths)
+        save_settings(self._cfg)
+
+    def _unhide_wallpaper(self, path: str):
+        abs_p = os.path.abspath(path)
+        hidden = self._get_hidden_wallpapers()
+        filtered = [p for p in hidden if os.path.abspath(p) != abs_p]
+        if len(filtered) != len(hidden):
+            self._save_hidden_wallpapers(filtered)
+
+    def _rebuild_wall_thumbs(self):
+        flow = getattr(self, "_wall_thumb_flow", None)
+        if flow is None:
+            return
+        while child := flow.get_first_child():
+            flow.remove(child)
+        self._wall_thumb_btns = []
+
+        current_bg = self._cfg.get("launcher", "bg_path", fallback="")
+        wallpapers = find_local_wallpapers(set(self._get_hidden_wallpapers()))
+        flow.set_visible(bool(wallpapers))
+        for wp in wallpapers:
+            item = Gtk.Overlay()
+            item.add_css_class("hsr-wall-item")
+
+            tbtn = Gtk.Button()
+            tbtn.add_css_class("hsr-wall-thumb")
+            if wp == current_bg:
+                tbtn.add_css_class("selected")
+            tbtn.set_tooltip_text(os.path.basename(wp))
+            pic = Gtk.Picture()
+            tex = self._load_texture(wp)
+            if tex is not None:
+                pic.set_paintable(tex)
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            pic.set_size_request(62, 40)
+            tbtn.set_child(pic)
+            tbtn.connect("clicked", self._on_select_wallpaper, wp)
+            item.set_child(tbtn)
+
+            if not _is_builtin_wallpaper(wp):
+                rm_btn = Gtk.Button(
+                    label="×",
+                    halign=Gtk.Align.END,
+                    valign=Gtk.Align.START,
+                )
+                rm_btn.add_css_class("hsr-wall-remove")
+                rm_btn.set_tooltip_text("Remove wallpaper from launcher")
+                rm_btn.connect("clicked", lambda _b, p=wp: self._remove_wallpaper(p))
+                item.add_overlay(rm_btn)
+
+            self._wall_thumb_btns.append((tbtn, wp))
+            flow.append(item)
+
+    def _sync_wall_controls(self, active_path: str):
         for tbtn, wp in getattr(self, "_wall_thumb_btns", []):
             if wp == active_path:
                 tbtn.add_css_class("selected")
             else:
                 tbtn.remove_css_class("selected")
+        if hasattr(self, "_remove_bg_btn") and self._remove_bg_btn is not None:
+            removable = bool(active_path and not _is_builtin_wallpaper(active_path))
+            self._remove_bg_btn.set_sensitive(removable)
+
+    def _remove_wallpaper(self, path: str):
+        """Delete an imported copy or hide an external wallpaper from the launcher."""
+        if not path or _is_builtin_wallpaper(path):
+            return
+        abs_p = os.path.abspath(path)
+        if _is_imported_wallpaper(path):
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        else:
+            hidden = self._get_hidden_wallpapers()
+            if abs_p not in {os.path.abspath(p) for p in hidden}:
+                hidden.append(abs_p)
+                self._save_hidden_wallpapers(hidden)
+
+        current_bg = self._cfg.get("launcher", "bg_path", fallback="")
+        if current_bg and os.path.abspath(current_bg) == abs_p:
+            self._on_clear_bg(None)
+        else:
+            self._sync_wall_controls(current_bg)
+        self._rebuild_wall_thumbs()
 
     def _on_select_wallpaper(self, btn, path: str):
         self._cfg["launcher"]["bg_path"] = path
         save_settings(self._cfg)
         if hasattr(self, "_bg_path_lbl"):
             self._bg_path_lbl.set_label(os.path.basename(path))
-        self._sync_wall_thumb_selection(path)
+        self._sync_wall_controls(path)
         self._apply_background()
 
     def _on_clear_bg(self, btn):
@@ -3519,7 +4192,7 @@ class HSRLauncher(Gtk.ApplicationWindow):
         save_settings(self._cfg)
         if hasattr(self, "_bg_path_lbl"):
             self._bg_path_lbl.set_label("None (default)")
-        self._sync_wall_thumb_selection("")
+        self._sync_wall_controls("")
         self._apply_background()
 
     def _on_opacity_changed(self, scale):

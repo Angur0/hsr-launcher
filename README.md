@@ -25,9 +25,16 @@ A Honkai: Star Rail Phone Menu–inspired Wayland application launcher built wit
 - **Dynamic Profile Header & Live Settings**
   - Displays OS & kernel info, battery gauge, circular avatar, `System Uptime`, `Date & Time`, and home directory `Storage Space` bar.
   - Settings panel lets you switch panel side (`Left` / `Right`), pick local wallpapers (from `assets/`, `~/.config/noctalia/wallpapers`, `~/Pictures/Wallpaper`, `~/Pictures/Wallpapers`) or custom images via the system file picker, adjust wallpaper brightness scrim, and scale UI font size (`8–18 px`) live.
+- **Remote PC Wheel**
+  - A sidebar button (monitor icon) opens a second radial wheel, styled and animated like the power wheel, with **Wake**, **Wake & Wait**, **Check Status**, **Reboot** and **Shut Down**.
+  - **Reboot** and **Shut Down** need a second pick within 5 seconds ("Select again to confirm" shows in the hub); the other sectors run at once.
+  - Picking a sector runs the backend command in the background while the launcher stays open. Progress and results appear as an HSR-style **status card inside the panel** (bottom of the main area): a spinner while it works, then green (success), grey (PC offline) or red (error) with a countdown bar. Click the card to dismiss it. Nothing is drawn over the rest of your desktop. If you close the launcher before a command finishes, the result is shown the next time you open it.
+  - The medallion in the middle of the PC wheel is a live status light: **green** when the PC is online, **red** when it is off, black when unknown. It comes from a direct LAN check (no Telegram message), refreshed every 3 seconds while the wheel is open. Picking **Check Status** with a `host` set is a silent refresh too: the wheel stays open, the wedge flashes, and no toast or Telegram message is produced (without `host` it runs `pcbot status` and shows a card). Enable it with `[pc] host = <PC IP>` and optionally `port = 445` (default) in `settings.ini`.
+  - The default backend is `pcbot` (Telegram Wake-on-LAN bot client, bundled in `pcbot/` and installed by `install.sh`); override it with `[pc] command = ...` in `settings.ini`.
+  - Backend contract: `<command> wake|wakewait|status|reboot --yes|shutdown --yes`, exit `0` = success/online, `1` = negative/offline, output text is shown on the status card. `shutdown --yes` must also answer the bot's own confirmation: `pcbot` sends `/shutdown` and then `yes` within the bot's 5-second window, so the launcher's second pick is the only confirmation you give.
 - **Full Keyboard Navigation**
   - `Up` / `Down` / `Left` / `Right`: Navigate apps grid (2D across wide pinned cards and square tiles), radial wheel, clipboard list, and settings.
-  - `Tab` / `Shift+Tab`: Step through sidebar buttons (`Notifications`, `Clipboard`, `Screenshot`, `Settings`, `Power Menu`, `Close`) and back to search.
+  - `Tab` / `Shift+Tab`: Step through sidebar buttons (`Notifications`, `Clipboard`, `Screenshot`, `Remote PC`, `Settings`, `Power Menu`, `Close`) and back to search.
   - `Ctrl+P`: Pin/unpin focused app or clipboard entry.
   - `Home` / `End`: Jump to first/last app tile; typing on a focused tile filters search immediately.
   - `Esc`: Dismiss active popup/clipboard view or close the launcher.
@@ -52,8 +59,9 @@ A Honkai: Star Rail Phone Menu–inspired Wayland application launcher built wit
    ```bash
    git clone https://github.com/Angur0/hsr-launcher.git ~/Projects/hsr-launcher
    cd ~/Projects/hsr-launcher
-   ./install.sh
+   ./install.sh            # add --no-pcbot to skip the Remote PC backend
    ```
+   The installer also installs `pcbot` into `~/.local/bin` (needs [uv](https://docs.astral.sh/uv/)). For the Remote PC wheel, log in once with `pcbot login` (see `pcbot/README.md`).
 
 2. Autostart the background daemon in Niri (`~/.config/niri/cfg/autostart.kdl`):
    ```kdl
@@ -69,6 +77,38 @@ A Honkai: Star Rail Phone Menu–inspired Wayland application launcher built wit
 
 ---
 
+## Remote PC setup
+
+The Remote PC wheel controls another computer (wake, reboot, shut down) through a small ESP32
+Wake-on-LAN device and its Telegram bot. The launcher only needs three things:
+
+1. **The bot and the ESP32 firmware** (a separate project; see its own README). The bot only accepts
+   commands from your Telegram account, and asks for a `yes` reply within 5 seconds before it
+   reboots or shuts the PC down.
+2. **`pcbot`**, installed by `./install.sh`. It logs in to Telegram as *you* and talks to the bot:
+   ```bash
+   pcbot login      # one time: api_id/api_hash from https://my.telegram.org, phone number, login code
+   pcbot status     # quick end-to-end check
+   ```
+3. **Settings** in `~/.config/hsr-launcher/settings.ini` (all optional):
+   ```ini
+   [pc]
+   host = 192.168.1.50     # the PC's IP; enables the status light and the silent Check Status
+   port = 445              # TCP port that is open while the PC is on (445 Windows file sharing, 3389 RDP, 22 SSH)
+   command = pcbot         # backend command; see the contract above
+   ```
+
+| Key | Default | Effect |
+| :--- | :--- | :--- |
+| `host` | empty | Without it the medallion stays black and Check Status runs `pcbot status` (one Telegram message plus a card). |
+| `port` | `445` | Port probed on `host` to decide green or red. |
+| `command` | `pcbot` | Backend executable and arguments. It is looked up on `PATH` and in `~/.local/bin`. |
+
+`pcbot` stores its login in `~/.config/pcbot/` (mode 600). That session is a full login to your Telegram
+account: never commit or share it, and run `pcbot logout` to end it.
+
+---
+
 ## Files
 
 | File | Purpose |
@@ -77,5 +117,6 @@ A Honkai: Star Rail Phone Menu–inspired Wayland application launcher built wit
 | `style.css` | HSR glassmorphism, tile, sidebar capsule, clipboard, and animation styling |
 | `launch.sh` | Fast-path D-Bus toggle script with portable `SCRIPT_DIR` resolution and cold-start `LD_PRELOAD` fallback |
 | `install.sh` | Installs launcher files & assets into `~/.config/hsr-launcher` and restarts the running daemon |
+| `pcbot/` | Telegram Wake-on-LAN bot client (`pcbot`) used by the Remote PC wheel; installed to `~/.local/bin` by `install.sh` |
 | `assets/` | Default wallpaper and sidebar/wheel SVG & WebP icons |
-| `settings.ini` | Auto-generated user settings (side, wallpaper, opacity, font size, pinned apps) |
+| `settings.ini` | Auto-generated user settings (side, wallpaper, opacity, font size, pinned apps, optional `[pc]` section) |

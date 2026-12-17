@@ -456,6 +456,15 @@ flowboxchild {
     border-color: @accent;
     color: #f0e6cc;
 }
+.hsr-settings-btn:disabled {
+    opacity: 0.42;
+}
+.hsr-settings-btn.danger:hover,
+.hsr-settings-btn.danger:focus-visible {
+    border-color: #e06050;
+    color: #f4a49a;
+}
+
 
 .hsr-wall-thumb {
     background-color: rgba(26, 24, 16, 0.75);
@@ -469,6 +478,32 @@ flowboxchild {
 .hsr-wall-thumb:focus-visible,
 .hsr-wall-thumb.selected {
     border-color: @accent;
+}
+
+.hsr-wall-remove {
+    background-color: rgba(12, 11, 9, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+    color: #f0e6cc;
+    font-size: 11px;
+    font-weight: bold;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0;
+    margin: 3px;
+    opacity: 0.0;
+    transition: opacity 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.hsr-wall-item:hover .hsr-wall-remove,
+.hsr-wall-item:focus-within .hsr-wall-remove,
+.hsr-wall-remove:hover,
+.hsr-wall-remove:focus-visible {
+    opacity: 1.0;
+}
+.hsr-wall-remove:hover,
+.hsr-wall-remove:focus-visible {
+    border-color: #e06050;
+    color: #ff8e80;
 }
 
 .hsr-settings-scale trough {
@@ -611,8 +646,10 @@ flowboxchild {
 .hsr-popup-close:focus,
 .hsr-popup-close:focus-visible {
     color: #e06050;
-    background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(224, 96, 80, 0.45);
+    background: transparent;
+    border-color: transparent;
+    outline: none;
+    box-shadow: none;
 }
 
 .hsr-power-divider {
@@ -733,6 +770,23 @@ flowboxchild {
     border-color: rgba(255, 255, 255, 0.40);
 }
 
+.hsr-clip-action.hsr-clip-close,
+.hsr-clip-action.hsr-clip-close:hover,
+.hsr-clip-action.hsr-clip-close:focus,
+.hsr-clip-action.hsr-clip-close:focus-visible {
+    background: transparent;
+    border: 1px solid transparent;
+    outline: none;
+    box-shadow: none;
+    transition: color 100ms ease;
+}
+
+.hsr-clip-action.hsr-clip-close:hover,
+.hsr-clip-action.hsr-clip-close:focus,
+.hsr-clip-action.hsr-clip-close:focus-visible {
+    color: #e06050;
+}
+
 .hsr-clip-action.active {
     background-color: rgba(200, 169, 110, 0.26);
     border-color: @accent;
@@ -820,4 +874,91 @@ flowboxchild {
 .hsr-clip-empty {
     color: rgba(212, 197, 160, 0.65);
     font-size: 12px;
+}
+
+/* ── HSR toast (status card inside the launcher panel) ───────────────── */
+.hsr-toast {
+    background-color: rgba(17, 17, 17, 0.96);
+    border: 1px solid #2e2a1a;
+    border-left: 4px solid @accent;
+    border-radius: 6px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+    opacity: 1.0;
+}
+.hsr-toast.anim-hidden {
+    opacity: 0.0;
+    transform: translateY(18px);
+}
+.hsr-toast.anim-open {
+    opacity: 1.0;
+    transform: translateY(0px);
+    transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+                transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.hsr-toast.anim-closing {
+    opacity: 0.0;
+    transform: translateY(18px);
+    transition: opacity 180ms cubic-bezier(0.4, 0, 1, 1),
+                transform 180ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.hsr-toast-row {
+    padding: 14px 16px 12px 14px;
+}
+.hsr-toast-title {
+    color: @accent;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+}
+.hsr-toast-text {
+    color: #f0e6cc;
+    font-size: 15px;
+}
+.hsr-toast spinner {
+    color: @accent;
+    min-width: 26px;
+    min-height: 26px;
+}
+
+.hsr-toast-bar,
+.hsr-toast-bar trough,
+.hsr-toast-bar progress {
+    min-height: 3px;
+    border-radius: 0;
+}
+.hsr-toast-bar trough {
+    background-color: rgba(255, 255, 255, 0.07);
+}
+.hsr-toast-bar progress {
+    background-color: @accent;
+}
+
+.hsr-toast.kind-success {
+    border-left-color: #6fe39a;
+}
+.hsr-toast.kind-success .hsr-toast-title {
+    color: #6fe39a;
+}
+.hsr-toast.kind-success .hsr-toast-bar progress {
+    background-color: #6fe39a;
+}
+.hsr-toast.kind-offline {
+    border-left-color: #b8b2a0;
+}
+.hsr-toast.kind-offline .hsr-toast-title {
+    color: #b8b2a0;
+}
+.hsr-toast.kind-offline .hsr-toast-bar progress {
+    background-color: #b8b2a0;
+}
+.hsr-toast.kind-error {
+    border-left-color: #e8826f;
+}
+.hsr-toast.kind-error .hsr-toast-title {
+    color: #e8826f;
+}
+.hsr-toast.kind-error .hsr-toast-bar progress {
+    background-color: #e8826f;
 }
