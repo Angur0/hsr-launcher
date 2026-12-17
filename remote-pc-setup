@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Guided setup for the HSR Launcher Remote PC wheel.
+
+Walks through everything the wheel needs and writes the [pc] section of settings.ini:
+
+  1. Telegram login for pcbot (the backend that talks to your Wake-on-LAN bot)
+  2. a check that the bot answers
+  3. your PC's IP address (suggested from the devices your computer has seen on the LAN)
+  4. the TCP port that is open while the PC is on (drives the green/red status light)
+  5. how the Connect sector opens a session: Parsec, RDP, or your own command
+
+Safe to re-run at any time; existing values are offered as defaults. Use --help for the
+non-interactive flags.
+"""
+import argparse
+import configparser
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+CONFIG_DIR = XDG_CONFIG / "hsr-launcher"
+SETTINGS = CONFIG_DIR / "settings.ini"
+PCBOT_SESSION = XDG_CONFIG / "pcbot" / "session.session"
+STATUS_PORTS = (
+    (445, "Windows file sharing"),
+    (3389, "Remote Desktop"),
+    (22, "SSH"),
+    (5900, "VNC"),
+)
+PEER_ID_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
+
+USE_COLOR = sys.stdout.isatty()
+
+
+def paint(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def title(text: str) -> None:
+    print("\n" + paint("1;35", text))
+
+
+def info(text: str) -> None:
+    print("  " + text)
+
+
+def good(text: str) -> None:
+    print("  " + paint("32", "✔ ") + text)
+
+
+def warn(text: str) -> None:
+    print("  " + paint("33", "! ") + text)
+
+
+# ── prompts ────────────────────────────────────────────────────────────────────
+
+class Aborted(Exception):
+    pass
+
+
+def ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = input(f"  {prompt}{suffix}: ").strip()
+    except EOFError:
+        raise Aborted("no more input")
+    return answer or default
+
+
+def confirm(prompt: str, default: bool = True) -> bool:
+    hint = "Y/n" if default else "y/N"
+    answer = ask(f"{prompt} [{hint}]").lower()
+    if not answer:
+        return default
+    return answer.startswith("y")
+
+
+def choose(prompt: str, options: list[str], default: int = 1) -> int:
+    """Numbered menu; returns the 1-based choice."""
+    for i, text in enumerate(options, 1):
+        info(f"[{i}] {text}")
+    while True:
+        raw = ask(prompt, str(default))
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return int(raw)
+        warn(f"Enter a number from 1 to {len(options)}.")
+
+
+# ── settings ───────────────────────────────────────────────────────────────────
+
+def load_settings() -> configparser.ConfigParser:
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(SETTINGS)
+    return cfg
+
+
+def pc_section(cfg: configparser.ConfigParser) -> dict[str, str]:
+    return dict(cfg["pc"]) if cfg.has_section("pc") else {}
+
+
+def save_pc(host: str, port: int, connect: str) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if SETTINGS.exists():
+        shutil.copy2(SETTINGS, SETTINGS.with_name(SETTINGS.name + ".bak"))
+    cfg = load_settings()
+    if not cfg.has_section("pc"):
+        cfg.add_section("pc")
+    cfg["pc"]["host"] = host
+    cfg["pc"]["port"] = str(port)
+    if connect:
+        cfg["pc"]["connect"] = connect
+    else:
+        cfg.remove_option("pc", "connect")
+    with open(SETTINGS, "w") as f:
+        cfg.write(f)
+
+
+# ── discovery helpers ──────────────────────────────────────────────────────────
+
+def tcp_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def valid_ipv4(text: str) -> bool:
+    try:
+        ipaddress.IPv4Address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def default_gateway() -> str:
+    try:
+        out = subprocess.run(["ip", "-4", "route", "show", "default"],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"default via (\S+)", out)
+        return m.group(1) if m else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def lan_candidates() -> list[tuple[str, str]]:
+    """(ip, mac) of devices this computer has recently talked to on the LAN."""
+    try:
+        out = subprocess.run(["ip", "-4", "neigh", "show"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    gateway = default_gateway()
+    rows = []
+    for line in out.splitlines():
+        parts = line.split()
+        if "lladdr" not in parts or parts[-1] not in ("REACHABLE", "STALE", "DELAY", "PROBE"):
+            continue
+        ip, mac = parts[0], parts[parts.index("lladdr") + 1]
+        if ip != gateway and valid_ipv4(ip):
+            rows.append((ip, mac))
+    return rows
+
+
+def parsec_hosts() -> list[tuple[str, str]]:
+    """(computer name, peer id) of the host Parsec last connected to, if any."""
+    try:
+        data = json.loads((Path.home() / ".parsec" / "metrics_client.json").read_text())
+    except (OSError, ValueError):
+        return []
+    peer = data.get("host_peer_id") if isinstance(data, dict) else None
+    if isinstance(peer, str) and PEER_ID_RE.match(peer):
+        return [(str(data.get("host_computer_name") or ""), peer)]
+    return []
+
+
+def find_pcbot() -> str:
+    return shutil.which("pcbot") or shutil.which("pcbot", path=str(Path.home() / ".local" / "bin")) or ""
+
+
+def restart_daemon() -> bool:
+    uid = str(os.getuid())
+    pattern = r"hsr_launcher\.py --daemon"
+    if subprocess.run(["pgrep", "-u", uid, "-f", pattern], capture_output=True).returncode != 0:
+        return False
+    subprocess.run(["pkill", "-u", uid, "-f", pattern], capture_output=True)
+    for _ in range(40):
+        if subprocess.run(["pgrep", "-u", uid, "-f", pattern], capture_output=True).returncode != 0:
+            break
+        time.sleep(0.05)
+    launch = str(CONFIG_DIR / "launch.sh")
+    niri_ok = shutil.which("niri") and subprocess.run(
+        ["niri", "msg", "version"], capture_output=True).returncode == 0
+    if niri_ok:
+        subprocess.run(["niri", "msg", "action", "spawn", "--", launch, "--daemon"], capture_output=True)
+    else:
+        subprocess.Popen([launch, "--daemon"], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+# ── steps ──────────────────────────────────────────────────────────────────────
+
+def step_telegram(interactive: bool) -> str:
+    title("1/5  Telegram login (pcbot)")
+    pcbot = find_pcbot()
+    if not pcbot:
+        warn("pcbot is not installed. Run ./install.sh from the hsr-launcher repo (it needs https://docs.astral.sh/uv/).")
+        return ""
+    if PCBOT_SESSION.exists():
+        good("pcbot is logged in to Telegram.")
+        return pcbot
+    info("pcbot logs in as you so it can message your Wake-on-LAN bot.")
+    info("You need an api_id and api_hash from https://my.telegram.org (API development tools),")
+    info("then your phone number and the login code Telegram sends you.")
+    if interactive and confirm("Log in now?"):
+        subprocess.call([pcbot, "login"])
+        if PCBOT_SESSION.exists():
+            good("Logged in.")
+        else:
+            warn("Login did not finish. Run  pcbot login  later.")
+    else:
+        warn("Skipped. Run  pcbot login  before using Wake, Reboot or Shut Down.")
+    return pcbot
+
+
+def step_bot_check(pcbot: str) -> None:
+    title("2/5  Is the bot answering?")
+    if not pcbot or not PCBOT_SESSION.exists():
+        warn("Skipped (pcbot is not logged in yet).")
+        return
+    info("Sending /status to your bot (up to 40 s)...")
+    try:
+        r = subprocess.run([pcbot, "status"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        warn(f"Could not run pcbot: {e}")
+        return
+    text = (r.stdout.strip() or r.stderr.strip()).splitlines()
+    last = text[-1] if text else ""
+    if r.returncode in (0, 1):
+        good(f"The bot answered: {last}")
+    elif r.returncode == 3:
+        warn("No reply. Is the ESP32 powered and online? See the ESP32 project's README.")
+    else:
+        warn(last or f"pcbot exited with code {r.returncode}")
+
+
+def step_host(current: str, interactive: bool, given: str) -> str:
+    title("3/5  Your PC's address")
+    if given:
+        if not valid_ipv4(given):
+            raise SystemExit(f"Not an IPv4 address: {given}")
+        info(f"Using {given}")
+        return given
+    cands = lan_candidates()
+    if interactive and cands:
+        info("Devices your computer has talked to on this network (is your PC one of them?):")
+        options = [f"{ip}   ({mac})" for ip, mac in cands] + ["Type an address myself"]
+        default = 1
+        for i, (ip, _mac) in enumerate(cands, 1):
+            if ip == current:
+                default = i
+        pick = choose("Which one", options, default)
+        if pick <= len(cands):
+            return cands[pick - 1][0]
+    elif interactive:
+        info("Tip: give your PC a fixed (reserved) IP in your router so this never changes.")
+    if not interactive:
+        if current:
+            return current
+        raise SystemExit("No PC address known: pass --host <ip>.")
+    while True:
+        host = ask("PC IP address", current)
+        if valid_ipv4(host):
+            return host
+        warn("That is not a valid IPv4 address.")
+
+
+def step_port(host: str, current: str, interactive: bool, given: int | None) -> int:
+    title("4/5  Status port")
+    if given:
+        info(f"Using port {given}")
+        return given
+    info("The wheel's green/red light checks that a TCP port answers, which only happens while the PC is on.")
+    open_ports = [(p, d) for p, d in STATUS_PORTS if tcp_open(host, p)]
+    if open_ports:
+        for p, d in open_ports:
+            good(f"port {p} ({d}) is open on {host}")
+        found = open_ports[0][0]
+        if not interactive:
+            return found
+        return int(ask("Port to use", str(found)))
+    warn(f"No common port answered on {host}. The PC may be off, or its firewall blocks them.")
+    info("Windows: allow port 445 from your LAN (see the ESP32 project's README), or pick another open port.")
+    default = current or "445"
+    if not interactive:
+        return int(default)
+    while True:
+        raw = ask("Port to use", default)
+        if raw.isdigit() and 1 <= int(raw) <= 65535:
+            return int(raw)
+        warn("Enter a port number between 1 and 65535.")
+
+
+def step_connect(current: str, interactive: bool, given: str | None) -> str:
+    title("5/5  Connect sector")
+    peers = parsec_hosts()
+
+    if given is not None:
+        if given.lower() == "none":
+            info("Connect sector disabled.")
+            return ""
+        if given.lower().startswith("parsec"):
+            peer = given.split(":", 1)[1] if ":" in given else (peers[0][1] if peers else "")
+            if not PEER_ID_RE.match(peer):
+                raise SystemExit("Parsec peer id not found: use --connect parsec:<peer id>.")
+            return f"parsecd peer_id={peer}"
+        return given
+
+    clients = []
+    if shutil.which("parsecd"):
+        clients.append("parsec")
+    rdp = shutil.which("xfreerdp3") or shutil.which("xfreerdp")
+    if rdp:
+        clients.append("rdp")
+    info("The Connect sector opens a remote session. It stays greyed out while the PC is off.")
+    labels = {
+        "parsec": "Parsec (found parsecd)",
+        "rdp": f"Remote Desktop / RDP (found {Path(rdp).name})" if rdp else "",
+    }
+    options = [labels[c] for c in clients] + ["My own command", "No Connect sector"]
+    if not interactive:
+        return current
+    default = 1
+    if current:
+        info(f"Current command: {current}")
+        default = len(options) - 1
+    pick = choose("How do you connect", options, default)
+    kind = clients[pick - 1] if pick <= len(clients) else ("custom" if pick == len(options) - 1 else "none")
+
+    if kind == "none":
+        return ""
+    if kind == "custom":
+        info("Use {host} for the PC address, e.g.  xfreerdp3 /v:{host}")
+        return ask("Command", current)
+    if kind == "parsec":
+        peer = ""
+        if peers:
+            name, pid = peers[0]
+            label = f'"{name}"' if name else "you connected to last"
+            if confirm(f"Use the Parsec computer {label} (id {pid[:6]}...)?"):
+                peer = pid
+        while not PEER_ID_RE.match(peer):
+            info("Open Parsec > Computers and copy the peer id of your PC.")
+            peer = ask("Peer id")
+            if not PEER_ID_RE.match(peer):
+                warn("That does not look like a Parsec peer id (letters and digits only).")
+        return f"parsecd peer_id={peer}"
+    user = ask("Windows user name (optional)", "")
+    parts = [Path(rdp).name, "/v:{host}", "/dynamic-resolution", "/cert:tofu"]
+    if user:
+        parts.insert(2, f"/u:{user}")
+    return " ".join(parts)
+
+
+# ── main ───────────────────────────────────────────────────────────────────────
+
+def show_status() -> int:
+    title("Remote PC setup status")
+    pc = pc_section(load_settings())
+    host, port, connect = pc.get("host", ""), pc.get("port", "445"), pc.get("connect", "")
+    info(f"settings file : {SETTINGS}")
+    info(f"host          : {host or '(not set)'}")
+    info(f"port          : {port}")
+    shown = re.sub(r"(peer_id=[A-Za-z0-9]{6})[A-Za-z0-9]+", r"\1…", connect)   # keep ids out of pasted logs
+    info(f"connect       : {shown or '(not set)'}")
+    pcbot = find_pcbot()
+    info(f"pcbot         : {pcbot or 'not installed'}")
+    info(f"pcbot login   : {'yes' if PCBOT_SESSION.exists() else 'no'}")
+    if host and port.isdigit():
+        info(f"PC online     : {'yes' if tcp_open(host, int(port)) else 'no'} (TCP {port})")
+    return 0 if host else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Guided setup for the HSR Launcher Remote PC wheel.")
+    ap.add_argument("--host", help="PC IPv4 address")
+    ap.add_argument("--port", type=int, help="TCP port that is open while the PC is on (default: auto-detect, else 445)")
+    ap.add_argument("--connect", help='Connect command, "parsec" / "parsec:<peer id>", or "none"; {host} is replaced by the PC address')
+    ap.add_argument("--yes", action="store_true", help="never prompt: use flags, detected values and current settings")
+    ap.add_argument("--no-restart", action="store_true", help="do not restart the launcher daemon afterwards")
+    ap.add_argument("--status", action="store_true", help="show the current configuration and checks, change nothing")
+    ap.add_argument("--is-configured", action="store_true", help="exit 0 if [pc] host is already set (for scripts)")
+    args = ap.parse_args()
+
+    if args.is_configured:
+        return 0 if pc_section(load_settings()).get("host", "").strip() else 1
+    if args.status:
+        return show_status()
+
+    interactive = not args.yes
+    pc = pc_section(load_settings())
+    try:
+        title("HSR Launcher: Remote PC setup")
+        info("This sets up the Remote PC wheel (wake, reboot, shut down, status light, connect).")
+        info("It needs the Wake-on-LAN bot to exist already (see the ESP32 project's README).")
+        if interactive and pc.get("host"):
+            info(f"Already configured for {pc['host']}.")
+            if not confirm("Change the configuration?", False):
+                return 0
+
+        pcbot = step_telegram(interactive)
+        if interactive:
+            step_bot_check(pcbot)
+        host = step_host(pc.get("host", ""), interactive, args.host or "")
+        port = step_port(host, pc.get("port", ""), interactive, args.port)
+        connect = step_connect(pc.get("connect", ""), interactive, args.connect)
+    except (Aborted, KeyboardInterrupt):
+        print("\n  Setup cancelled; nothing was changed.")
+        return 1
+
+    save_pc(host, port, connect)
+    title("Saved")
+    info(f"host    = {host}")
+    info(f"port    = {port}")
+    info(f"connect = {connect or '(none)'}")
+    info(f"written to {SETTINGS} (previous copy: settings.ini.bak)")
+    online = tcp_open(host, port)
+    (good if online else warn)(f"PC is {'online' if online else 'offline'} right now (TCP {port}).")
+
+    if args.no_restart:
+        info("Restart the launcher to apply it.")
+    elif restart_daemon():
+        good("Restarted the launcher daemon. Open the launcher and click the monitor icon.")
+    else:
+        info("The launcher daemon is not running; the settings apply the next time it starts.")
+    info("Re-run any time:  remote-pc-setup   (status only:  remote-pc-setup --status)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
